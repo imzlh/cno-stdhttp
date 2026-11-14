@@ -86,7 +86,7 @@ function bombGuard(
 
 /** Streaming decompressor for incremental decompression. */
 export class StreamingDecompressor {
-    private _stream: ReturnType<typeof zlib.createGunzip> | null;
+    private _stream: CModuleZLib.Inflate | null;
     private _encoding: string;
     private _deflateRawFallback = false;
     private _produced = false;
@@ -96,8 +96,8 @@ export class StreamingDecompressor {
     constructor(encoding: string, maxOutput = MAX_DECOMPRESS_BYTES) {
         this._encoding = encoding.toLowerCase().trim();
         this._maxOutput = maxOutput;
-        if (this._encoding === 'gzip') this._stream = zlib.createGunzip();
-        else if (this._encoding === 'deflate') this._stream = zlib.createInflate();
+        if (this._encoding === 'gzip') this._stream = new zlib.Gunzip();
+        else if (this._encoding === 'deflate') this._stream = new zlib.Inflate();
         else this._stream = null;
     }
     decompress(chunk: Uint8Array): Uint8Array {
@@ -113,7 +113,7 @@ export class StreamingDecompressor {
             // would inflate against a fresh window and emit garbage.
             if (this._encoding === 'deflate' && !this._deflateRawFallback && !this._produced) {
                 this._deflateRawFallback = true;
-                this._stream = zlib.createInflateRaw();
+                this._stream = new zlib.InflateRaw();
                 const out = new Uint8Array(this._stream.inflate(chunk));
                 this._produced = true;
                 this._total += out.length;
@@ -151,11 +151,11 @@ export function createCompressor(encoding: string, level = zlib.DEFAULT_COMPRESS
 
 /** Streaming compressor — produces a single continuous gzip/deflate stream across multiple chunks. */
 export class StreamingCompressor {
-    private _stream: ReturnType<typeof zlib.createGzip> | null;
+    private _stream: CModuleZLib.Deflate | null;
     constructor(encoding: string, level = zlib.DEFAULT_COMPRESSION) {
         const enc = encoding.toLowerCase().trim();
-        if (enc === 'gzip') this._stream = zlib.createGzip(level);
-        else if (enc === 'deflate') this._stream = zlib.createDeflate(level);
+        if (enc === 'gzip') this._stream = new zlib.Gzip(level);
+        else if (enc === 'deflate') this._stream = new zlib.Deflate(level);
         else this._stream = null;
     }
     compress(chunk: Uint8Array): Uint8Array {
