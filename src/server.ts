@@ -1,18 +1,10 @@
 /** Accepts connections and serves HTTP/1.x or HTTP/2 (via ALPN, or h2c prior-knowledge for HTTP/2-only cleartext). */
 
-type Uint8Array = globalThis.Uint8Array<ArrayBuffer>;
-type NativeTcpCarrier = { __cnoTcp?: CModuleStreams.Stream };
-
-function isTcpStream(stream: CModuleStreams.Stream): stream is CModuleStreams.TCP {
-    return 'setNoDelay' in stream && 'setKeepAlive' in stream;
-}
-
 import { TcpSocket, type ISocket } from "./socket";
 import { h1, H1ServerConnection } from "./h1";
 import { h2, H2Connection, type H2Stream } from "./h2";
 import { h2Available } from "./h2-native";
 import {
-    type RawRequest, type RawResponse,
     type ProtocolConnection, type ProtocolServerConfig, type ProtocolClientConfig,
     HttpVersion, ALPN, defaultAlpnProtocols,
     type StreamPoll
@@ -26,6 +18,12 @@ const os = import.meta.use('os');
 const ssl = import.meta.use('ssl');
 const streams = import.meta.use('streams');
 const timers = import.meta.use('timers');
+
+type Uint8Array = globalThis.Uint8Array<ArrayBuffer>;
+
+function isTcpStream(stream: CModuleStreams.Stream): stream is CModuleStreams.TCP {
+    return 'setNoDelay' in stream && 'setKeepAlive' in stream;
+}
 
 /* ------------------------------------------------------------------ */
 /* Types                                                              */
@@ -54,6 +52,13 @@ export interface HttpRequest {
     httpVersion: string;
     headers: Array<[string, string]>;
     body: StreamPoll | null;
+    /** Stop delivering request-body bytes while preserving the current response. */
+    cancelBody(): void;
+    readonly connection: {
+        readonly transport: CModuleStreams.TCP | CModuleStreams.Pipe;
+        readonly remoteAddress: { ip: string; port: number } | { path: string };
+        close(): void;
+    };
 }
 
 export interface HttpResponse {
@@ -65,7 +70,7 @@ export interface HttpResponse {
     end(chunk?: Uint8Array | string): Promise<void>;
     upgrade(): UpgradedConnection;
     /** Subscribe to terminal transport/response-stream close; returns an unsubscribe function. */
-    onTerminalClose?(listener: () => void): () => void;
+    onTerminalClose(listener: () => void): () => void;
     close(): void;
 }
 
@@ -89,11 +94,10 @@ interface IProtocol {
 /* Protocol registry NOTE: add H3 here when ready */
 /* ------------------------------------------------------------------ */
 
-const PROTOCOL_MODULES = new Map<HttpVersion, IProtocol>([
-    [HttpVersion.HTTP11, h1],
-]);
-if (h2Available()) {
-    PROTOCOL_MODULES.set(HttpVersion.HTTP2, h2);
+function protocolModule(version: HttpVersion): IProtocol | undefined {
+    if (version === HttpVersion.HTTP11 || version === HttpVersion.HTTP10) return h1;
+    if (version === HttpVersion.HTTP2 && h2Available()) return h2;
+    return undefined;
 }
 
 /**
@@ -101,8 +105,7 @@ if (h2Available()) {
  * an empty ALPN list reaches negotiateProtocol with `undefined`. HTTP/1.0 folds into the h1 module.
  */
 function isServable(v: HttpVersion): boolean {
-    if (v === HttpVersion.HTTP10) return PROTOCOL_MODULES.has(HttpVersion.HTTP11);
-    return PROTOCOL_MODULES.has(v);
+    return protocolModule(v) !== undefined;
 }
 
 /* ------------------------------------------------------------------ */
@@ -119,6 +122,7 @@ export class Server {
     private connections = new Set<ProtocolConnection>();
     // Keep transport ownership before a protocol connection exists, including TLS handshakes.
     private inflight = new Map<Promise<void>, TcpSocket>();
+    private pendingConnections = new Set<TcpSocket>();
     private listening = false;
     private draining = false;
     private drainResolve: (() => void) | null = null;
@@ -176,7 +180,9 @@ export class Server {
             keepAliveTimeout: config.keepAliveTimeout ?? 60000,
             maxRequestsPerConnection: config.maxRequestsPerConnection ?? 100,
             requestTimeout: config.requestTimeout ?? 300000,
-            protocols: config.protocols ?? [HttpVersion.HTTP11],
+            protocols: config.protocols ?? (config.cert && config.key
+                ? [HttpVersion.HTTP2, HttpVersion.HTTP11]
+                : [HttpVersion.HTTP11]),
             maxHeadersCount: config.maxHeadersCount ?? 2000,
             maxHeaderSize: config.maxHeaderSize ?? 16384,
             maxConnections: config.maxConnections ?? 0,
@@ -232,7 +238,11 @@ export class Server {
             }
             if (!client) return;
             if (!this.listening || this.draining) { client.close(); return; }
-            if (this.config.maxConnections > 0 && this.connections.size >= this.config.maxConnections) {
+            // A transport counts as a connection from accept until either the
+            // protocol is registered or the handshake/accept promise settles.
+            // Counting only `connections` lets TLS handshakes bypass the cap.
+            if (this.config.maxConnections > 0
+                && this.connections.size + this.pendingConnections.size >= this.config.maxConnections) {
                 client.close();
                 return;
             }
@@ -241,6 +251,7 @@ export class Server {
                 client.setKeepAlive(true, 1000);
             }
             const tcpSocket = new TcpSocket(client);
+            this.pendingConnections.add(tcpSocket);
             const done = this.handleConnection(tcpSocket).catch((e: Error) => {
                 // A rejection before registration would otherwise leak the fd.
                 tcpSocket.close();
@@ -249,6 +260,7 @@ export class Server {
             this.inflight.set(done, tcpSocket);
             void done.then(() => {
                 this.inflight.delete(done);
+                this.pendingConnections.delete(tcpSocket);
                 if (this.draining && this.inflight.size === 0) this._completeDrain();
             });
         };
@@ -287,6 +299,14 @@ export class Server {
     /** Force-close all connections immediately. */
     shutdown(): Promise<void> {
         return this.beginDrain(true);
+    }
+
+    ref(): void {
+        this.listener?.ref();
+    }
+
+    unref(): void {
+        this.listener?.unref();
     }
 
     address(): { ip: string; port: number } | { path: string } | null {
@@ -333,9 +353,10 @@ export class Server {
             maxConnections: this.config.maxConnections,
         };
 
-        const protoModule = PROTOCOL_MODULES.get(version);
+        const protoModule = protocolModule(version);
         if (!protoModule) throw new Error(`Unsupported HTTP protocol version: ${version}`);
         const protoConn = await protoModule.server.accept(socket, protoConfig);
+        this.pendingConnections.delete(socket);
         if (!this.listening) {
             protoConn.close();
             return;
@@ -395,7 +416,6 @@ export class Server {
                 return HttpVersion.HTTP2;
             }
             if (allow(HttpVersion.HTTP11)) return HttpVersion.HTTP11;
-            if (allow(HttpVersion.HTTP2)) return HttpVersion.HTTP2;
         }
         return null;
     }
@@ -427,7 +447,7 @@ export class Server {
                 },
             });
             conn.onStreamOpen = stream => {
-                const handler = this.handleH2Stream(stream).catch((e: Error) => {
+                const handler = this.handleH2Stream(stream, socket, conn).catch((e: Error) => {
                     if (!TcpSocket.isDisconnectError(e)) {
                         try {
                             if (this.onRequestError) this.onRequestError(e, socket);
@@ -450,7 +470,16 @@ export class Server {
         });
     }
 
-    private async handleH2Stream(stream: H2Stream): Promise<void> {
+    private requestConnection(socket: TcpSocket, connection: ProtocolConnection): HttpRequest['connection'] {
+        const transport = socket.socket as CModuleStreams.TCP | CModuleStreams.Pipe;
+        return {
+            transport,
+            remoteAddress: isTcpStream(transport) ? transport.peername : { path: this.config.path },
+            close: () => connection.close(),
+        };
+    }
+
+    private async handleH2Stream(stream: H2Stream, socket: TcpSocket, connection: H2Connection): Promise<void> {
         await new Promise<void>((resolve, reject) => {
             stream.whenHeaders(() => resolve());
             stream.whenError(reject);
@@ -481,6 +510,8 @@ export class Server {
             httpVersion: '2.0',
             headers: raw,
             body,
+            cancelBody: () => stream.cancelBody(),
+            connection: this.requestConnection(socket, connection),
         };
         const httpRes = this.toH2HttpResponse(stream);
         await this.handler(httpReq, httpRes);
@@ -531,19 +562,20 @@ export class Server {
                 if (!headersSent) {
                     await response.writeHead(200, 'OK', []);
                 }
-                if (bodyless) {
-                    return;
-                } else if (chunk !== undefined) {
+                if (!bodyless && chunk !== undefined) {
                     const data = typeof chunk === 'string' ? engine.encodeString(chunk) : chunk;
                     stream.sendData(data, true);
-                } else {
+                } else if (!bodyless) {
                     stream.sendData(new Uint8Array(0), true);
                 }
+                await stream.waitForLocalEnd();
             },
             upgrade: () => {
                 throw new Error('HTTP/2 does not support connection upgrade');
             },
-            onTerminalClose: listener => stream.whenClosed(listener),
+            onTerminalClose: listener => stream.whenClosed(() => {
+                if (!stream.localComplete) listener();
+            }),
             close: () => {
                 try {
                     stream.abort();
@@ -568,11 +600,9 @@ export class Server {
             // Tell H1 before the handler writes so the response announces Connection: close.
             if (requestCount + 1 >= this.config.maxRequestsPerConnection) conn.disableKeepAlive();
             try {
-                keepAlive = await conn.handleRequest(async (req: RawRequest, _res: RawResponse) => {
-                    const httpReq = this.toHttpRequest(req);
-                    const httpRes = this.toHttpResponse(conn);
-                    await this.handler(httpReq, httpRes);
-                }, () => {
+                keepAlive = await conn.handleRequest(req => this.handler({
+                    ...req, connection: this.requestConnection(conn.socket, conn),
+                }, this.toHttpResponse(conn)), () => {
                     // A reused connection leaves the idle keep-alive deadline behind.
                     if (!firstRequest) {
                         if (tid !== null) timers.clearTimeout(tid);
@@ -604,33 +634,21 @@ export class Server {
     /* Adapters: Raw for HttpRequest/Response                         */
     /* -------------------------------------------------------------- */
 
-    private toHttpRequest(raw: RawRequest): HttpRequest {
-        const request = {
-            method: raw.method, url: raw.url, httpVersion: raw.httpVersion,
-            headers: raw.headers, body: raw.body as StreamPoll | null,
-        };
-        Reflect.set(request as object, '__cnoTcp', (raw as RawRequest & NativeTcpCarrier).__cnoTcp);
-        return request;
-    }
-
     private toHttpResponse(conn: H1ServerConnection): HttpResponse {
-        let headersSent = false;
+        const output = conn.currentResponse;
         const response = {
             status: 200, statusText: 'OK', headers: [] as Array<[string, string]>,
             writeHead: async (status: number, statusText?: string, headers?: Array<[string, string]>) => {
-                await conn.writeHead(status, statusText ?? 'OK', headers ?? []);
-                if (!(status >= 100 && status < 200 && status !== 101)) headersSent = true;
+                await output.writeHead(status, statusText ?? 'OK', headers ?? []);
             },
             write: async (chunk: Uint8Array | string) => {
-                if (!headersSent) { await conn.writeHead(200, 'OK', [['transfer-encoding', 'chunked']]); headersSent = true; }
-                await conn.writeData(typeof chunk === 'string' ? engine.encodeString(chunk) : chunk);
+                await output.writeData(typeof chunk === 'string' ? engine.encodeString(chunk) : chunk);
             },
             end: async (chunk?: Uint8Array | string) => {
-                if (chunk !== undefined) await conn.writeData(typeof chunk === 'string' ? engine.encodeString(chunk) : chunk);
-                await conn.endResponse();
+                await output.endResponse(chunk);
             },
             upgrade: () => {
-                conn.markUpgraded();
+                output.markUpgraded();
                 let pending = conn.takeUpgradeLeftover();
                 return {
                     socket: conn.socket,
@@ -653,9 +671,8 @@ export class Server {
                 };
             },
             onTerminalClose: (listener: () => void) => conn.onTerminalClose(listener),
-            close: () => conn.close(),
+            close: () => output.close(),
         };
-        Reflect.set(response as object, '__cnoTcp', conn.socket.socket);
         return response;
     }
 
