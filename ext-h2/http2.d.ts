@@ -12,10 +12,12 @@ declare namespace CModuleExternalHTTP2 {
     interface Settings {
         headerTableSize?: number;
         enablePush?: boolean;
+        enableConnectProtocol?: boolean;
         maxConcurrentStreams?: number;
         initialWindowSize?: number;
         maxFrameSize?: number;
         maxHeaderListSize?: number;
+        customSettings?: Record<number, number>;
     }
 
     interface StreamInfo {
@@ -26,8 +28,17 @@ declare namespace CModuleExternalHTTP2 {
         remoteWnd: number;
     }
 
+    interface SessionSettings extends Required<Omit<Settings, 'customSettings'>> {
+        maxHeaderSize: number;
+        customSettings?: Record<number, number>;
+    }
+
+    interface SessionOptions {
+        manualWindowUpdate?: boolean;
+    }
+
     class Session {
-        constructor(isServer: boolean, settings?: Settings);
+        constructor(isServer: boolean, settings?: Settings, options?: SessionOptions);
 
         receive(buffer: Uint8Array | ArrayBuffer): void;
         /** Drain outbound queue (preface/SETTINGS/frames) via onsend. */
@@ -38,6 +49,7 @@ declare namespace CModuleExternalHTTP2 {
         write(streamId: number, data: Uint8Array | ArrayBuffer, endStream?: boolean): void;
         trailers(streamId: number, headers: Header[]): void;
         reset(streamId: number, errorCode?: number): void;
+        /** Requires manualWindowUpdate; streamId 0 consumes only the connection window. */
         consume(streamId: number, length: number): void;
         wndUpdate(streamId: number, delta: number): void;
         ping(payload?: Uint8Array, isAck?: boolean): void;
@@ -53,6 +65,8 @@ declare namespace CModuleExternalHTTP2 {
         readonly nextStreamId: number;
         readonly localWnd: number;
         readonly remoteWnd: number;
+        readonly localSettings: SessionSettings | undefined;
+        readonly remoteSettings: SessionSettings | undefined;
 
         onsend: Callback<[chunk: Uint8Array]> | null;
         onstream: Callback<[streamId: number, headers: Header[], flags: number]> | null;
@@ -116,7 +130,7 @@ declare namespace CModuleExternalHTTP2 {
     };
 
     export { Session, constants };
-    export type { Header, Callback, Settings, StreamInfo };
+    export type { Header, Callback, Settings, SessionSettings, StreamInfo };
 }
 
 export default CModuleExternalHTTP2;

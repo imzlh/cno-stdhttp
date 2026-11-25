@@ -28,8 +28,7 @@ function isIPv6(hostname: string): boolean {
 
     const parseSide = (parts: string[], allowIpv4: boolean): number => {
         let count = 0;
-        for (let index = 0; index < parts.length; index++) {
-            const part = parts[index];
+        for (const [index, part] of parts.entries()) {
             if (part.includes('.')) {
                 if (!allowIpv4 || index !== parts.length - 1 || !isIPv4(part)) return -1;
                 count += 2;

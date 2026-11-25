@@ -1,0 +1,224 @@
+// @cno-host: false
+import assert from 'node:assert/strict';
+import common from 'node:_http_common';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+import { transformSync } from 'esbuild';
+
+const engine = {
+    encodeString: text => new TextEncoder().encode(text),
+    decodeString: bytes => new TextDecoder().decode(bytes),
+};
+
+class Parser {
+    state = { method: 0, httpMajor: 1, httpMinor: 1, upgrade: false };
+
+    constructor() {
+        this.reset();
+    }
+
+    reset() {
+        this.native?.close();
+        this.paused = false;
+        this.native = new common.HTTPParser();
+        this.native.initialize(common.HTTPParser.REQUEST, {});
+        this.native[common.HTTPParser.kOnHeadersComplete] = (major, minor, headers, method, url, _status, _reason, upgrade) => {
+            Object.assign(this.state, { method, httpMajor: major, httpMinor: minor, upgrade });
+            const target = Buffer.from(url);
+            this.onUrl?.(target, 0, target.length);
+            for (let index = 0; index < headers.length; index += 2) {
+                const name = Buffer.from(headers[index]);
+                const value = Buffer.from(headers[index + 1]);
+                this.onHeaderField?.(name, 0, name.length);
+                this.onHeaderValue?.(value, 0, value.length);
+            }
+            this.onHeadersComplete?.();
+        };
+        this.native[common.HTTPParser.kOnBody] = bytes => this.onBody?.(bytes, 0, bytes.length);
+        this.native[common.HTTPParser.kOnMessageComplete] = () => this.onMessageComplete?.();
+    }
+
+    execute(data) {
+        const bytes = Buffer.from(data);
+        for (let index = 0; index < bytes.length; index++) {
+            const result = this.native.execute(bytes.subarray(index, index + 1));
+            if (result instanceof Error) throw result;
+            if (this.paused) return { errno: 1, name: 'HPE_PAUSED', bytesConsumed: index + 1 };
+        }
+        return { errno: 0, bytesConsumed: bytes.length };
+    }
+
+    pause() {
+        this.paused = true;
+    }
+}
+
+function loadProtocol(name, h2) {
+    const modules = new Map();
+    const socket = { TcpSocket: class {
+        static isDisconnectError(error) {
+            return ['EOF', 'ECONNRESET', 'EPIPE'].includes(error?.code);
+        }
+    } };
+    const native = module => {
+        if (module === 'engine') return engine;
+        if (module === 'http') return { Parser, REQUEST: 0 };
+        if (module === 'error') return { errno: { EOF: 'EOF' }, Error: code => Object.assign(new Error(code), { code }) };
+        throw new Error(`unexpected native module: ${module}`);
+    };
+    function load(path) {
+        if (path === './socket') return socket;
+        if (path === './zlib') return {};
+        if (path === './h2-native') return { requireH2: () => h2 };
+        if (modules.has(path)) return modules.get(path);
+        const file = path === '../utils/assert' ? '../utils/assert.ts' : `../src/${path.slice(2)}.ts`;
+        const source = readFileSync(new URL(file, import.meta.url), 'utf8');
+        const compiled = transformSync(source, {
+            loader: 'ts', format: 'cjs', target: 'esnext', define: { 'import.meta.use': '__use' },
+        }).code;
+        const module = { exports: {} };
+        modules.set(path, module.exports);
+        vm.runInThisContext(`(function(module, exports, require, __use) {${compiled}\n})`)(module, module.exports, load, native);
+        modules.set(path, module.exports);
+        return module.exports;
+    }
+    return load(`./${name}`);
+}
+
+function h1Connection(t, packets, write) {
+    const { H1ServerConnection } = loadProtocol('h1');
+    const reads = [];
+    const output = [];
+    let closes = 0;
+    const socket = {
+        async read() {
+            if (packets.length) return Buffer.from(packets.shift());
+            const pending = Promise.withResolvers();
+            reads.push(pending);
+            return pending.promise;
+        },
+        async write(bytes) {
+            await write?.(bytes);
+            output.push(engine.decodeString(bytes));
+        },
+        onReadable() {},
+        stopReading() {},
+        close() {
+            closes++;
+            for (const pending of reads.splice(0)) pending.resolve(null);
+        },
+    };
+    const connection = new H1ServerConnection(socket, false);
+    t.after(() => { connection.close(); connection.parser.native.close(); });
+    return {
+        connection, output,
+        push(bytes) {
+            const pending = reads.shift();
+            if (pending) pending.resolve(Buffer.from(bytes));
+            else packets.push(bytes);
+        },
+        get closes() { return closes; },
+    };
+}
+
+async function turns() {
+    for (let count = 0; count < 40; count++) await Promise.resolve();
+}
+
+for (const framing of ['content-length', 'chunked']) {
+    test(`H1 cancelled ${framing} body drains before reusing its connection`, async t => {
+        const head = framing === 'content-length' ? 'Content-Length: 10' : 'Transfer-Encoding: chunked';
+        const partial = framing === 'content-length' ? 'partial' : '7\r\npartial\r\n';
+        const tail = framing === 'content-length' ? 'end' : '3\r\nend\r\n0\r\n\r\n';
+        const state = h1Connection(t, [`POST /first HTTP/1.1\r\nHost: local\r\n${head}\r\n\r\n${partial}`]);
+        let previous;
+        let completed = false;
+        const first = state.connection.handleRequest(async request => {
+            previous = request;
+            assert.ok(await request.body());
+            request.cancelBody();
+            assert.equal(await request.body(), null);
+            await state.connection.currentResponse.endResponse('accepted');
+        }).then(result => { completed = true; return result; });
+        await turns();
+        assert.ok(state.output.join('').includes('accepted'), 'response must finish without waiting for upload bytes');
+        assert.equal(completed, false, 'cancel must preserve the parser until the framed body ends');
+        state.push(`${tail}GET /next HTTP/1.1\r\nHost: local\r\n\r\n`);
+        assert.equal(await first, true);
+        assert.equal(await state.connection.handleRequest(async request => {
+            assert.equal(request.url, '/next');
+            previous.cancelBody();
+            await state.connection.currentResponse.endResponse('next');
+        }), true, 'a retained request cannot change the next response keep-alive policy');
+        assert.equal(state.closes, 0);
+    });
+}
+
+test('H1 response failure terminates a pending upload read', async t => {
+    const fault = new Error('response producer failed');
+    const state = h1Connection(t, ['POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 10\r\n\r\nx']);
+    let outcome;
+    const handled = state.connection.handleRequest(async () => { throw fault; })
+        .then(value => { outcome = value; }, error => { outcome = error; });
+    await turns();
+    assert.equal(outcome, fault, 'handler rejection must stop the upload instead of awaiting the peer');
+    assert.equal(state.closes, 1);
+    await handled;
+});
+
+function h2Connection(write) {
+    class Session {
+        nextStreamId = 1;
+        request(_headers, end) {
+            const id = this.nextStreamId;
+            this.nextStreamId += 2;
+            this.onsend(new Uint8Array([id]));
+            if (end) this.onframesent(1, id, 1);
+            return id;
+        }
+        destroy() {}
+        goaway() {}
+    }
+    const { H2Connection } = loadProtocol('h2', { Session, constants: { DATA: 0, HEADERS: 1 } });
+    let readable;
+    const socket = {
+        write,
+        onReadable(callback) { readable = callback; },
+        close() {},
+    };
+    const connection = new H2Connection(socket, false, false);
+    return { connection, eof() { readable(null); } };
+}
+
+test('H2 transport failure emits error before close and fails every pending output', async () => {
+    const fault = new Error('write failed');
+    const { connection } = h2Connection(async () => { throw fault; });
+    const events = [];
+    connection.on({ onError: error => events.push(error), onClose: () => events.push('close') });
+    const stream = connection.request([], true);
+    const sent = assert.rejects(stream.waitForLocalEnd(), error => error === fault);
+    await sent;
+    await turns();
+    assert.deepEqual(events, [fault, 'close']);
+});
+
+test('H2 stream error callbacks observe terminal state and close once', async () => {
+    const { H2Stream } = loadProtocol('h2');
+    let resets = 0;
+    const stream = new H2Stream({ session: { reset() { resets++; } } }, 1, true);
+    stream.acceptHeaders([[':method', 'POST']], 0);
+    let closes = 0;
+    const body = stream.bodyChunks().next();
+    const read = assert.rejects(body, { code: 'ERR_HTTP2_STREAM_ERROR' });
+    stream.whenError(() => {
+        assert.equal(stream.remoteEnded, true);
+        stream.close();
+        throw new Error('listener failed');
+    });
+    stream.whenClosed(() => { closes++; });
+    assert.throws(() => stream.acceptClose(8), /listener failed/);
+    assert.equal(closes, 1, 'listener exceptions must not strand close or pending readers');
+    assert.equal(resets, 0, 'a terminal stream must not reset again from its error callback');
+    await read;
+});

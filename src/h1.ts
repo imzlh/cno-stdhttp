@@ -1,9 +1,5 @@
 /** HTTP/1.x protocol, low-level (raw bytes and callbacks only, no WebAPI types). Framing rules: see docs/http1-framing.md. */
 
-const http = import.meta.use("http");
-const engine = import.meta.use("engine");
-const error = import.meta.use("error");
-
 import { TcpSocket } from "./socket";
 import {
     type ProtocolClient, type ProtocolServer, type ProtocolConnection,
@@ -22,6 +18,10 @@ import {
     connectionTokens,
 } from "./h1-frame";
 import { assert } from "../utils/assert";
+
+const http = import.meta.use("http");
+const engine = import.meta.use("engine");
+const error = import.meta.use("error");
 
 type Uint8Array = globalThis.Uint8Array<ArrayBuffer>;
 
@@ -442,16 +442,21 @@ export class HttpResponseParser {
 class H1Stream implements ProtocolStream {
     readonly id: number | string = 0;
     private conn: H1ServerConnection | H1ClientConnection;
-    private isServer: boolean;
+    private serverResponse: H1ServerResponse | null;
+    private serverRequest: Promise<RawRequest> | null;
     private clientRequest: H1ClientRequest | null = null;
     private clientHeadStarted = false;
     private clientFinished = false;
-    constructor(conn: H1ServerConnection | H1ClientConnection, isServer: boolean) { this.conn = conn; this.isServer = isServer; }
+    constructor(conn: H1ServerConnection | H1ClientConnection, isServer: boolean) {
+        this.conn = conn;
+        this.serverResponse = isServer ? (conn as H1ServerConnection).currentResponse : null;
+        this.serverRequest = isServer ? (conn as H1ServerConnection).readRequest() : null;
+    }
 
     async writeHead(data: RawRequest | RawResponse): Promise<void> {
-        if (this.isServer) {
+        if (this.serverResponse) {
             const res = data as RawResponse;
-            await (this.conn as H1ServerConnection).writeHead(res.status, res.statusText, res.headers);
+            await this.serverResponse.writeHead(res.status, res.statusText, res.headers);
         } else {
             if (this.clientHeadStarted || this.clientFinished) {
                 throw new Error('request headers already sent');
@@ -461,34 +466,328 @@ class H1Stream implements ProtocolStream {
         }
     }
     async writeData(data: Uint8Array): Promise<void> {
-        if (this.isServer) await (this.conn as H1ServerConnection).writeData(data);
+        if (this.serverResponse) await this.serverResponse.writeData(data);
         else {
             if (!this.clientRequest) throw new Error('request headers have not been sent');
             await this.clientRequest.writeData(data);
         }
     }
     async end(data?: Uint8Array): Promise<void> {
-        if (this.isServer) await (this.conn as H1ServerConnection).endResponse(data);
+        if (this.serverResponse) await this.serverResponse.endResponse(data);
         else {
             if (!this.clientRequest) throw new Error('request headers have not been sent');
             await this.clientRequest.end(data);
         }
     }
     async readMessage(): Promise<RawRequest | RawResponse> {
-        if (this.isServer) return (this.conn as H1ServerConnection).readRequest();
+        if (this.serverRequest) return this.serverRequest;
         if (!this.clientRequest) throw new Error('request headers have not been sent');
         const response = await this.clientRequest.readResponse();
         this.clientRequest = null;
         this.clientFinished = true;
         return response;
     }
-    abort(code?: number): void { this.conn.close(); }
-    close(): void { this.conn.close(); }
+    abort(code?: number): void { this.close(); }
+    close(): void {
+        if (this.serverResponse) this.serverResponse.close();
+        else this.conn.close();
+    }
 }
 
 /* ------------------------------------------------------------------ */
 /* H1 Server Connection                                               */
 /* ------------------------------------------------------------------ */
+
+export interface H1ServerRequest extends RawRequest {
+    cancelBody(): void;
+}
+
+class H1RequestBody {
+    private chunks: Uint8Array[] = [];
+    private buffered = 0;
+    private polled = false;
+    private drain: PromiseWithResolvers<void> | null = null;
+    private pending: PromiseWithResolvers<Uint8Array | null> | null = null;
+    private failure: Error | undefined;
+    private cancelled = false;
+    private finished = false;
+
+    get ended(): boolean { return this.finished; }
+    push(chunk: Uint8Array): boolean {
+        if (this.cancelled) return true;
+        if (this.pending) {
+            const pending = this.pending;
+            this.pending = null;
+            pending.resolve(chunk);
+            return true;
+        }
+        this.chunks.push(chunk);
+        this.buffered += chunk.byteLength;
+        return this.buffered <= MAX_BUFFERED_BODY_BYTES;
+    }
+
+    poll(): Promise<Uint8Array | null> {
+        if (this.cancelled) return Promise.resolve(null);
+        this.polled = true;
+        const chunk = this.chunks.shift();
+        if (chunk !== undefined) {
+            this.buffered -= chunk.byteLength;
+            if (this.buffered <= BODY_RESUME_MARK) this.resume();
+            return Promise.resolve(chunk);
+        }
+        if (this.failure) return Promise.reject(this.failure);
+        if (this.ended) return Promise.resolve(null);
+        if (this.pending) return Promise.reject(new Error('request body read already pending'));
+        this.pending = Promise.withResolvers<Uint8Array | null>();
+        return this.pending.promise;
+    }
+
+    waitForSpace(): Promise<void> | undefined {
+        if (this.polled && this.buffered >= BODY_HIGH_WATER_MARK) {
+            return (this.drain ??= Promise.withResolvers<void>()).promise;
+        }
+    }
+
+    finish(failure?: Error): void {
+        if (this.ended) return;
+        this.finished = true;
+        this.failure = failure;
+        const pending = this.pending;
+        this.pending = null;
+        if (failure) this.discard();
+        else this.resume();
+        if (failure) pending?.reject(failure);
+        else pending?.resolve(null);
+    }
+
+    discard(): void {
+        this.chunks = [];
+        this.buffered = 0;
+        this.resume();
+    }
+
+    cancel(): void {
+        if (this.cancelled) return;
+        this.cancelled = true;
+        this.discard();
+        const pending = this.pending;
+        this.pending = null;
+        pending?.resolve(null);
+    }
+
+    private resume(): void {
+        const drain = this.drain;
+        this.drain = null;
+        drain?.resolve();
+    }
+}
+
+export class H1ServerResponse {
+    private _headersSent = false;
+    private ended = false;
+    private writable = true;
+    private finalHeadQueued = false;
+    private chunkedEncoding = false;
+    private endPromise: Promise<void> | null = null;
+    private writeQueue: Promise<void> = Promise.resolve();
+    private bodyBytes = 0;
+    private contentLength: number | null = null;
+    private framed = false;
+    private bodyless = false;
+    private failure: Error | null = null;
+
+    constructor(
+        private connection: H1ServerConnection | null,
+        private readonly method: string,
+        private readonly httpVersion: string,
+        public keepAlive: boolean,
+        private readonly keepAliveTimeoutMs: number,
+    ) {}
+
+    get headersSent(): boolean { return this._headersSent; }
+
+    private requireConnection(): H1ServerConnection {
+        if (this.failure) throw this.failure;
+        if (!this.connection) throw new Error('Response already ended');
+        return this.connection;
+    }
+
+    private enqueue(operation: () => Promise<void>): Promise<void> {
+        const write = this.writeQueue.then(operation);
+        this.writeQueue = write.catch(error => {
+            this.fail(error instanceof Error ? error : new Error(String(error)));
+        });
+        return write;
+    }
+
+    private async writeBytes(bytes: Uint8Array): Promise<void> {
+        const connection = this.requireConnection();
+        try {
+            await connection.socket.write(bytes);
+        } catch (err) {
+            const fault = err instanceof Error ? err : new Error(String(err));
+            connection.markTransportError(fault);
+            throw fault;
+        }
+    }
+
+    async writeHead(status: number, statusText: string, headers: Array<[string, string]>): Promise<void> {
+        this.requireConnection();
+        if (!this.writable) throw new Error('Response already ended');
+        const informational = status >= 100 && status < 200 && status !== 101;
+        if (this._headersSent || this.finalHeadQueued) throw new Error('Headers already sent');
+        if (!informational) this.finalHeadQueued = true;
+        return this.enqueue(() => this.sendHead(status, statusText, headers));
+    }
+
+    private async sendHead(status: number, statusText: string, headers: Array<[string, string]>): Promise<void> {
+        this.requireConnection();
+        const informational = status >= 100 && status < 200 && status !== 101;
+        if (this._headersSent) throw new Error('Headers already sent');
+        // Never mutate a handler-owned reusable header list.
+        headers = headers.map(([name, value]) => [name, value] as [string, string]);
+        if (informational) {
+            await this.writeBytes(encodeResponseHead('1.1', status, statusText, headers));
+            return;
+        }
+        const headerValue = (name: string): string | undefined =>
+            headers.find(([field]) => field.toLowerCase() === name)?.[1];
+        const hasHeader = (name: string): boolean =>
+            headers.some(([field]) => field.toLowerCase() === name);
+        const isBodyForbiddenStatus = (status >= 100 && status < 200)
+            || status === 204 || status === 205 || status === 304;
+        this.bodyless = isBodyForbiddenStatus || this.method === 'HEAD';
+        if (isBodyForbiddenStatus) {
+            headers = headers.filter(([name]) => {
+                const key = name.toLowerCase();
+                return key !== 'content-encoding' && key !== 'transfer-encoding';
+            });
+            this.chunkedEncoding = false;
+        }
+        const contentLengths = headers.filter(([name]) => name.toLowerCase() === 'content-length');
+        if (contentLengths.length > 1) throw new Error('invalid Content-Length');
+        if (contentLengths.length === 1) {
+            const value = contentLengths[0]![1].trim();
+            if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+                throw new Error('invalid Content-Length');
+            }
+            this.contentLength = Number(value);
+        }
+        const transferEncoding = headerValue('transfer-encoding');
+        if (transferEncoding && contentLengths.length > 0 && !isBodyForbiddenStatus) {
+            throw new Error('Content-Length cannot be combined with Transfer-Encoding');
+        }
+        if (transferEncoding !== undefined && !isChunkedEncoding(transferEncoding)) throw new Error('unsupported Transfer-Encoding');
+        if (isChunkedEncoding(transferEncoding)) this.chunkedEncoding = true;
+        if (connectionTokens(headerValue('connection')).includes('close')) this.keepAlive = false;
+        const needsFraming = !isBodyForbiddenStatus && this.method !== 'HEAD'
+            && !this.chunkedEncoding && !hasHeader('content-length');
+        const isUpgradeResponse = status === 101 && hasHeader('upgrade');
+        if (needsFraming) {
+            if (this.httpVersion === '1.0' || hasHeader('transfer-encoding')) this.keepAlive = false;
+            else this.chunkedEncoding = true;
+        }
+        this.framed = !needsFraming || this.chunkedEncoding;
+        if (this.bodyless) this.contentLength = null;
+        let outHeaders = headers.slice();
+        if (needsFraming && this.chunkedEncoding) outHeaders.push(['transfer-encoding', 'chunked']);
+        if (!hasHeader('connection')) {
+            outHeaders.push(['Connection', this.keepAlive ? 'keep-alive' : 'close']);
+        } else if (!this.keepAlive && !isUpgradeResponse) {
+            outHeaders = outHeaders.filter(([name]) => name.toLowerCase() !== 'connection');
+            outHeaders.push(['Connection', 'close']);
+        }
+        if (this.keepAlive && !hasHeader('keep-alive') && this.keepAliveTimeoutMs > 0) {
+            const seconds = Math.max(1, Math.floor(this.keepAliveTimeoutMs / 1000));
+            outHeaders.push(['Keep-Alive', `timeout=${seconds}`]);
+        }
+        await this.writeBytes(encodeResponseHead('1.1', status, statusText, outHeaders));
+        this._headersSent = true;
+    }
+
+    async writeData(chunk: Uint8Array | string): Promise<void> {
+        this.requireConnection();
+        if (!this.writable) throw new Error('Response already ended');
+        if (!this._headersSent) this.finalHeadQueued = true;
+        return this.enqueue(() => this.sendData(chunk));
+    }
+
+    private async sendData(chunk: Uint8Array | string): Promise<void> {
+        this.requireConnection();
+        if (!this._headersSent) await this.sendHead(200, 'OK', []);
+        if (this.bodyless) return;
+        const data = typeof chunk === 'string' ? engine.encodeString(chunk) : chunk;
+        if (data.byteLength === 0) return;
+        if (this.contentLength !== null && this.bodyBytes + data.byteLength > this.contentLength) {
+            const fault = new Error('response body exceeds Content-Length');
+            this.requireConnection().markTransportError(fault);
+            throw fault;
+        }
+        this.bodyBytes += data.byteLength;
+        await this.writeBytes(this.chunkedEncoding ? encodeChunkedFrame(data) : data);
+    }
+
+    async endResponse(chunk?: Uint8Array | string): Promise<void> {
+        if (this.endPromise) return this.endPromise;
+        if (this.ended) return;
+        this.requireConnection();
+        if (!this.writable) throw new Error('Response already ended');
+        this.writable = false;
+        if (!this._headersSent) this.finalHeadQueued = true;
+        this.endPromise = this.enqueue(async () => {
+            this.requireConnection();
+            if (chunk !== undefined) await this.sendData(chunk);
+            else if (!this._headersSent) await this.sendHead(200, 'OK', [['content-length', '0']]);
+            if (this.bodyless) this.chunkedEncoding = false;
+            else {
+                if (this.chunkedEncoding) {
+                    await this.writeBytes(encodeChunkedTrailer());
+                    this.chunkedEncoding = false;
+                } else if (!this.framed) this.keepAlive = false;
+                if (this.contentLength !== null && this.bodyBytes !== this.contentLength) {
+                    const fault = new Error('response body does not match Content-Length');
+                    this.requireConnection().markTransportError(fault);
+                    throw fault;
+                }
+            }
+            this.ended = true;
+        });
+        return this.endPromise;
+    }
+
+    close(): void {
+        if (!this.ended) this.connection?.close();
+    }
+
+    markUpgraded(): void {
+        const connection = this.requireConnection();
+        if (!this.writable) throw new Error('Response already ended');
+        connection.markUpgraded();
+    }
+
+    fail(fault: Error): void {
+        this.failure ??= fault;
+        this.writable = false;
+        this.keepAlive = false;
+    }
+
+    detach(): void {
+        this.writable = false;
+        if (!this.failure) this.ended = true;
+        this.connection = null;
+    }
+
+    async release(): Promise<void> {
+        try {
+            if (!this.ended && !this.failure) await this.endResponse();
+            this.writable = false;
+            await this.writeQueue;
+            if (this.failure) throw this.failure;
+        } finally {
+            this.detach();
+        }
+    }
+}
 
 export class H1ServerConnection implements ProtocolConnection {
     readonly version = HttpVersion.HTTP11;
@@ -506,15 +805,7 @@ export class H1ServerConnection implements ProtocolConnection {
     private headerField = ''; private headerValue: string | null = null; private headersOk = false;
     private expectBody = false; private contentLength = 0; private chunked = false;
     private bodyRead = 0;
-    private headersSent = false; private responseEnded = false; private chunkedEncoding = false;
-    /** The single in-flight response termination, shared by concurrent/reentrant callers. */
-    private responseEndPromise: Promise<void> | null = null;
-    private responseBodyBytes = 0;
-    private responseContentLength: number | null = null;
-    /** Response has explicit framing (chunked, content-length, or bodyless status/HEAD). */
-    private responseFramed = false;
-    /** RFC 9112 §6.3: HEAD / 1xx / 204 / 205 / 304 end at the header block. */
-    private bodyless = false;
+    private response: H1ServerResponse | null = null;
     /** Header-block fault (oversized headers, bad framing) — answer 400, never run the handler. */
     private requestError: Error | null = null;
     /** Status to answer a rejected header block with (431 for an oversized head). */
@@ -532,18 +823,9 @@ export class H1ServerConnection implements ProtocolConnection {
     private pendingInput: Uint8Array | null = null;
     private responseReadCleanup: (() => void) | null = null;
     private events: ProtocolConnectionEvents = { onstream: null, onError: null, onClose: null, onGoaway: null, onSettings: null };
-    private bodyChunk: Uint8Array[] = [];
-    /** Undelivered bytes sitting in bodyChunk; drives backpressure and the hard cap. */
-    private bufferedBody = 0;
-    /** True once the handler has polled req.body() at least once — i.e. a real consumer exists. */
-    private bodyPolled = false;
-    /** Resolved when the queue drains below BODY_RESUME_MARK, so the read loop can continue. */
-    private drainWaiter: PromiseWithResolvers<void> | null = null;
-    private pendingPromise: PromiseWithResolvers<Uint8Array | null> | null = null;
-    private bodyError: Error | null = null;
+    private requestBody: H1RequestBody | null = null;
     /** Peer/transport fault observed on read — writers must see the same coded error. */
     private transportError: Error | null = null;
-    private ended = false;
     /** True while a request handler is parsing, reading, or writing. */
     private requestInProgress = false;
 
@@ -559,6 +841,11 @@ export class H1ServerConnection implements ProtocolConnection {
 
     isClosed(): boolean { return this._closed; }
 
+    get currentResponse(): H1ServerResponse {
+        assert(this.response, 'No active HTTP response');
+        return this.response;
+    }
+
     /** Subscribe to terminal H1 transport close. Late subscribers run once immediately. */
     onTerminalClose(listener: () => void): () => void {
         if (this._closed) {
@@ -573,6 +860,7 @@ export class H1ServerConnection implements ProtocolConnection {
     beginDrain(): void {
         this.forceClose = true;
         this.keepAlive = false;
+        if (this.response) this.response.keepAlive = false;
         // Node's server.close() does not own upgraded sockets; only force shutdown close()s them.
         if (!this._upgraded && !this.requestInProgress) this.close();
     }
@@ -581,13 +869,9 @@ export class H1ServerConnection implements ProtocolConnection {
         return error.Error(error.errno.EOF);
     }
 
-    private markTransportError(err: Error): void {
+    markTransportError(err: Error): void {
         if (!this.transportError) this.transportError = err;
-    }
-
-    private throwIfTransportDead(): void {
-        if (this._closed) throw this.transportError ?? this.peerClosedError();
-        if (this.transportError) throw this.transportError;
+        this.response?.fail(this.transportError);
     }
 
     private watchPendingResponse(): () => void {
@@ -624,51 +908,12 @@ export class H1ServerConnection implements ProtocolConnection {
         return stop;
     }
 
-    private enqueue(u8: Uint8Array) {
-        const pending = this.pendingPromise;
-        if (pending) {
-            this.pendingPromise = null;
-            pending.resolve(u8);
-            return;
-        }
-        this.bodyChunk.push(u8);
-        this.bufferedBody += u8.byteLength;
-    }
-
-    /** Let the read loop continue once the consumer has taken enough out of the queue. */
-    private wakeDrain(): void {
-        const w = this.drainWaiter;
-        if (w && this.bufferedBody <= BODY_RESUME_MARK) {
-            this.drainWaiter = null;
-            w.resolve();
-        }
-    }
-
-    /** Release retained body bytes; the body is being failed and nothing will read them. */
-    private discardBody(): void {
-        this.bodyChunk = [];
-        this.bufferedBody = 0;
-        const w = this.drainWaiter;
-        if (w) { this.drainWaiter = null; w.resolve(); }
-    }
-
-    private finishBody(): void {
-        this.ended = true;
-        const w = this.drainWaiter;
-        if (w) { this.drainWaiter = null; w.resolve(); }
-        const pending = this.pendingPromise;
-        if (pending) {
-            this.pendingPromise = null;
-            pending.resolve(null);
-        }
-    }
-
     private failBody(err: Error): void {
         this.markTransportError(err);
         // Before the declared body length, a disconnect is truncation, not a clean EOF.
         if (TcpSocket.isDisconnectError(err) && !this.bodyIncomplete()) {
-            this.discardBody();
-            this.finishBody();
+            this.requestBody?.discard();
+            this.requestBody?.finish();
             this.close();
             return;
         }
@@ -678,14 +923,7 @@ export class H1ServerConnection implements ProtocolConnection {
                 { code: 'ECONNRESET' },
             );
         }
-        this.bodyError = err;
-        this.ended = true;
-        this.discardBody();
-        const pending = this.pendingPromise;
-        if (pending) {
-            this.pendingPromise = null;
-            pending.reject(err);
-        }
+        this.requestBody?.finish(err);
         if (TcpSocket.isDisconnectError(err)) this.close();
     }
 
@@ -722,15 +960,12 @@ export class H1ServerConnection implements ProtocolConnection {
     /** Minimal close-delimited error response for a rejected header block. */
     private async rejectRequest(status: number, statusText: string): Promise<void> {
         this.keepAlive = false;
-        this.responseFramed = true;
         try {
             await this.socket.write(encodeResponseHead(this.requestHttpVersion, status, statusText, [
                 ['Content-Length', '0'],
                 ['Connection', 'close'],
             ]));
         } catch { /* peer already gone */ }
-        this.headersSent = true;
-        this.responseEnded = true;
     }
 
     private setupParser(): void {
@@ -774,22 +1009,17 @@ export class H1ServerConnection implements ProtocolConnection {
             }
         };
         this.parser.onBody = (buf, off, len) => {
-            // Already failed: retaining these would re-grow the queue we just discarded.
-            if (this.bodyError || this._closed) return;
-            const u8 = toByteView(buf).slice(off, off + len);
+            const body = this.requestBody;
+            if (!body || body.ended || this._closed) return;
             // Counts bytes actually delivered, so truncation can be told from clean EOF.
             this.bodyRead += len;
-            this.enqueue(u8);
-            if (this.bufferedBody > MAX_BUFFERED_BODY_BYTES) {
-                this.discardBody();
-                this.bodyError = Object.assign(
+            if (!body.push(toByteView(buf).slice(off, off + len))) {
+                body.finish(Object.assign(
                     new Error(`request body exceeds ${MAX_BUFFERED_BODY_BYTES} buffered bytes`),
                     { code: 'ERR_HTTP_REQUEST_BODY_TOO_LARGE' },
-                );
-                this.ended = true;
+                ));
                 this.keepAlive = false;
-                const pending = this.pendingPromise;
-                if (pending) { this.pendingPromise = null; pending.reject(this.bodyError); }
+                if (this.response) this.response.keepAlive = false;
                 this.parser.pause();
             }
         }
@@ -797,7 +1027,7 @@ export class H1ServerConnection implements ProtocolConnection {
             // llhttp does not emit onHeadersComplete for the trailer block, so the last
             // trailer pair has no following field callback to flush it.
             this.commitRequestHeader();
-            this.finishBody();
+            this.requestBody?.finish();
             this.parser.pause();
         };
     }
@@ -814,43 +1044,50 @@ export class H1ServerConnection implements ProtocolConnection {
         this.headerValue = null;
     }
 
-    async handleRequest(handler: (req: RawRequest, res: RawResponse) => void | Promise<void>, onHeaders?: () => void, onBodyComplete?: () => void): Promise<boolean> {
+    async handleRequest(handler: (req: H1ServerRequest, res: RawResponse) => void | Promise<void>, onHeaders?: () => void, onBodyComplete?: () => void): Promise<boolean> {
+        try {
+            return await this.readAndHandleRequest(handler, onHeaders, onBodyComplete);
+        } catch (error) {
+            const fault = error instanceof Error ? error : new Error(String(error));
+            this.markTransportError(fault);
+            this.requestBody?.finish(fault);
+            this.close();
+            throw fault;
+        } finally {
+            this.response?.detach();
+            this.response = null;
+            this.requestBody = null;
+            this.requestInProgress = false;
+        }
+    }
+
+    private async readAndHandleRequest(handler: (req: H1ServerRequest, res: RawResponse) => void | Promise<void>, onHeaders?: () => void, onBodyComplete?: () => void): Promise<boolean> {
         this.requestInProgress = false;
         this.method = ''; this.url = ''; this.reqHeaders = []; this.headerField = ''; this.headerValue = null; this.headersOk = false;
         this.expectBody = false; this.contentLength = 0; this.chunked = false; this.bodyRead = 0;
-        this.headersSent = false; this.responseEnded = false; this.responseFramed = false;
-        this.responseEndPromise = null;
-        this.responseBodyBytes = 0; this.responseContentLength = null;
-        this.chunkedEncoding = false;
         this.requestHttpVersion = '1.1';
-        this.bodyless = false; this.requestError = null; this.requestErrorStatus = 400; this.trailers = [];
+        this.requestError = null; this.requestErrorStatus = 400; this.trailers = [];
         this.headerBytes = 0;
-        this.bodyChunk = [];
-        this.bufferedBody = 0;
-        this.bodyPolled = false;
-        this.drainWaiter = null;
-        this.pendingPromise = null;
-        this.bodyError = null;
         this.transportError = null;
-        this.ended = false;
+        const body = this.requestBody = new H1RequestBody();
 
-        const req: RawRequest = {
+        const req: H1ServerRequest = {
             method: '', url: '', httpVersion: this.requestHttpVersion,
-            headers: this.reqHeaders, body: null
+            headers: this.reqHeaders, body: null,
+            cancelBody: () => body.cancel(),
         };
-        Reflect.set(req as object, '__cnoTcp', this.socket.socket);
         const res: RawResponse = {
             status: 200, statusText: 'OK', headers: [], body: null
         };
         let handlePromise: Promise<void> | undefined;
+        let responsePromise: Promise<void> | undefined;
         let handlerStarted = false;
 
-        while (!this.ended) {
-            // Backpressure only once a consumer has polled the body.
-            if (this.bodyPolled && this.bufferedBody >= BODY_HIGH_WATER_MARK && !this.ended) {
-                if (!this.drainWaiter) this.drainWaiter = Promise.withResolvers<void>();
-                await this.drainWaiter.promise;
-                if (this.ended) break;
+        while (!body.ended) {
+            const drain = body.waitForSpace();
+            if (drain) {
+                await drain;
+                if (body.ended) break;
             }
             let data = this.pendingInput;
             this.pendingInput = null;
@@ -887,41 +1124,37 @@ export class H1ServerConnection implements ProtocolConnection {
 
             // A rejected header block must never reach the handler.
             if (this.requestError && !handlerStarted) {
-                this.finishBody();
+                body.finish();
                 const status = this.requestErrorStatus;
                 await this.rejectRequest(status, status === 431 ? 'Request Header Fields Too Large' : 'Bad Request');
                 this.requestInProgress = false;
                 return false;
             }
-            if (this.requestError && handlerStarted && !this.ended) {
+            if (this.requestError && handlerStarted && !body.ended) {
                 this.failBody(this.requestError);
                 this.keepAlive = false;
+                if (this.response) this.response.keepAlive = false;
             }
 
             if (this.headersOk && !handlerStarted) {
                 handlerStarted = true;
+                this.response = new H1ServerResponse(this, this.method, this.requestHttpVersion, this.keepAlive, this.keepAliveTimeoutMs);
                 onHeaders?.();
                 req.method = this.method;
                 req.url = this.url;
                 req.httpVersion = this.requestHttpVersion;
-                if (this.expectBody) {
-                    req.body = () => {
-                        // Polling marks that a consumer exists, which enables backpressure.
-                        this.bodyPolled = true;
-                        const chunk = this.bodyChunk.shift();
-                        if (chunk !== undefined) {
-                            this.bufferedBody -= chunk.byteLength;
-                            this.wakeDrain();
-                            return Promise.resolve(chunk);
-                        }
-                        if (this.bodyError) return Promise.reject(this.bodyError);
-                        if (this.ended) return Promise.resolve(null);
-                        const pending = Promise.withResolvers<Uint8Array | null>();
-                        this.pendingPromise = pending;
-                        return pending.promise;
-                    };
-                }
+                if (this.expectBody) req.body = () => body.poll();
                 handlePromise = Promise.resolve(handler(req, res));
+                const response = this.response;
+                responsePromise = handlePromise.then(() => response.release());
+                // The parser may still be draining the request while the response writes.
+                void responsePromise.catch(error => {
+                    if (this.response !== response) return;
+                    const fault = error instanceof Error ? error : new Error(String(error));
+                    this.markTransportError(fault);
+                    body.finish(fault);
+                    this.close();
+                });
             }
 
             if (r.errno !== 0) {
@@ -954,6 +1187,8 @@ export class H1ServerConnection implements ProtocolConnection {
             }
         }
 
+        if (!body.ended) body.finish();
+        this.requestBody = null;
         this.parser.reset(http.REQUEST); this.requestCount++;
         onBodyComplete?.();
         const terminal = Promise.withResolvers<void>();
@@ -961,155 +1196,16 @@ export class H1ServerConnection implements ProtocolConnection {
         let stopWatching: (() => void) | undefined;
         try {
             stopWatching = this.watchPendingResponse();
-            await Promise.race([handlePromise, terminal.promise]);
+            const response = this.response;
+            const finished = responsePromise ?? Promise.resolve(handlePromise).then(() => response?.release());
+            await Promise.race([finished, terminal.promise]);
         } finally {
             stopWatching?.();
             removeClose();
             this.requestInProgress = false;
         }
         if (this.transportError || this._closed) return false;
-        return this._upgraded ? false : this.keepAlive;
-    }
-
-    async writeHead(status: number, statusText: string, headers: Array<[string, string]>): Promise<void> {
-        this.throwIfTransportDead();
-        const informational = status >= 100 && status < 200 && status !== 101;
-        if (this.headersSent && !informational) throw new Error("Headers already sent");
-        if (this.responseEnded) throw new Error("Response already ended");
-        // Never mutate a handler-owned reusable header list.
-        headers = headers.map(([n, v]) => [n, v] as [string, string]);
-        if (informational) {
-            try {
-                await this.socket.write(encodeResponseHead('1.1', status, statusText, headers));
-            } catch (err) {
-                const e = err instanceof Error ? err : new Error(String(err));
-                this.markTransportError(e);
-                throw e;
-            }
-            return;
-        }
-        const headerValue = (name: string): string | undefined =>
-            headers.find(([n]) => n.toLowerCase() === name)?.[1];
-        const hasHeader = (name: string): boolean =>
-            headers.some(([n]) => n.toLowerCase() === name);
-        const isBodyForbiddenStatus = (status >= 100 && status < 200)
-            || status === 204 || status === 205 || status === 304;
-        // HEAD also ends at the header block; headers stay as set (HEAD mirrors GET).
-        this.bodyless = isBodyForbiddenStatus || this.method === 'HEAD';
-        if (isBodyForbiddenStatus) {
-            headers = headers.filter(([n]) => {
-                const key = n.toLowerCase();
-                return key !== 'content-encoding' && key !== 'transfer-encoding';
-            });
-            this.chunkedEncoding = false;
-        }
-        const contentLengths = headers.filter(([n]) => n.toLowerCase() === 'content-length');
-        if (contentLengths.length > 1) throw new Error('invalid Content-Length');
-        if (contentLengths.length === 1) {
-            const value = contentLengths[0]![1].trim();
-            if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
-                throw new Error('invalid Content-Length');
-            }
-            this.responseContentLength = Number(value);
-        }
-        const te = headerValue('transfer-encoding');
-        if (te && contentLengths.length > 0 && !isBodyForbiddenStatus) {
-            throw new Error('Content-Length cannot be combined with Transfer-Encoding');
-        }
-        if (te !== undefined && !isChunkedEncoding(te)) throw new Error('unsupported Transfer-Encoding');
-        if (isChunkedEncoding(te)) this.chunkedEncoding = true;
-        if (connectionTokens(headerValue('connection')).includes('close')) this.keepAlive = false;
-        // No framing from the handler: chunked on 1.1, close-delimited otherwise (Node parity).
-        const needsFraming = !isBodyForbiddenStatus && this.method !== 'HEAD'
-            && !this.chunkedEncoding && !hasHeader('content-length');
-        const isUpgradeResponse = status === 101 && hasHeader('upgrade');
-        if (needsFraming) {
-            if (this.requestHttpVersion === '1.0' || hasHeader('transfer-encoding')) this.keepAlive = false;
-            else this.chunkedEncoding = true;
-        }
-        this.responseFramed = !needsFraming || this.chunkedEncoding;
-        if (this.bodyless) this.responseContentLength = null;
-        if (this.forceClose) this.keepAlive = false;
-        let outHeaders = headers.slice();
-        if (needsFraming && this.chunkedEncoding) outHeaders.push(['transfer-encoding', 'chunked']);
-        if (!hasHeader('connection')) {
-            outHeaders.push(['Connection', this.keepAlive ? 'keep-alive' : 'close']);
-        } else if (!this.keepAlive && !isUpgradeResponse) {
-            outHeaders = outHeaders.filter(([n]) => n.toLowerCase() !== 'connection');
-            outHeaders.push(['Connection', 'close']);
-        }
-        if (this.keepAlive && !hasHeader('keep-alive') && this.keepAliveTimeoutMs > 0) {
-            const sec = Math.max(1, Math.floor(this.keepAliveTimeoutMs / 1000));
-            outHeaders.push(['Keep-Alive', `timeout=${sec}`]);
-        }
-        try {
-            // Always HTTP/1.1 in the status line (Node parity); requestHttpVersion still controls framing.
-            await this.socket.write(encodeResponseHead('1.1', status, statusText, outHeaders));
-        } catch (err) {
-            const e = err instanceof Error ? err : new Error(String(err));
-            this.markTransportError(e);
-            throw e;
-        }
-        this.headersSent = true;
-    }
-
-    async writeData(chunk: Uint8Array | string): Promise<void> {
-        this.throwIfTransportDead();
-        if (this.responseEnded) throw new Error("Response already ended");
-        if (!this.headersSent) await this.writeHead(200, "OK", []);
-        // A body byte here would be parsed as the head of the next response (Node drops too).
-        if (this.bodyless) return;
-        const data = typeof chunk === "string" ? engine.encodeString(chunk) : chunk;
-        if (data.byteLength === 0) return;
-        if (this.responseContentLength !== null && this.responseBodyBytes + data.byteLength > this.responseContentLength) {
-            const err = new Error('response body exceeds Content-Length');
-            this.markTransportError(err);
-            throw err;
-        }
-        // Reserve before awaiting so concurrent writes share the cap.
-        this.responseBodyBytes += data.byteLength;
-        try {
-            await this.socket.write(this.chunkedEncoding ? encodeChunkedFrame(data) : data);
-        } catch (err) {
-            const e = err instanceof Error ? err : new Error(String(err));
-            this.markTransportError(e);
-            throw e;
-        }
-    }
-
-    async endResponse(chunk?: Uint8Array | string): Promise<void> {
-        if (this.responseEnded) return;
-        if (this.responseEndPromise) return this.responseEndPromise;
-        const ending = this.finishResponse(chunk);
-        this.responseEndPromise = ending;
-        return ending;
-    }
-
-    private async finishResponse(chunk?: Uint8Array | string): Promise<void> {
-        this.throwIfTransportDead();
-        if (chunk !== undefined) await this.writeData(chunk);
-        else if (!this.headersSent) await this.writeHead(200, "OK", [['content-length', '0']]);
-        try {
-            if (this.bodyless) this.chunkedEncoding = false;
-            else {
-                if (this.chunkedEncoding) {
-                    await this.socket.write(encodeChunkedTrailer());
-                    this.chunkedEncoding = false;
-                }
-                else if (!this.responseFramed) {
-                    // Close-delimited: EOF is the only terminator.
-                    this.keepAlive = false;
-                }
-                if (this.responseContentLength !== null && this.responseBodyBytes !== this.responseContentLength) {
-                    throw new Error('response body does not match Content-Length');
-                }
-            }
-        } catch (err) {
-            const e = err instanceof Error ? err : new Error(String(err));
-            this.markTransportError(e);
-            throw e;
-        }
-        this.responseEnded = true;
+        return !this._upgraded && this.keepAlive && (!this.response || this.response.keepAlive);
     }
 
     receive(_d: Uint8Array): void { }
@@ -1121,10 +1217,11 @@ export class H1ServerConnection implements ProtocolConnection {
     close(): void {
         if (this._closed) return;
         this._closed = true;
+        this.response?.fail(this.transportError ?? this.peerClosedError());
         this.responseReadCleanup?.();
         this.requestInProgress = false;
         // A local close presents as peer EOF to body waiters.
-        if (!this.ended) this.failBody(this.transportError ?? this.peerClosedError());
+        if (this.requestBody && !this.requestBody.ended) this.failBody(this.transportError ?? this.peerClosedError());
         this.socket.close();
         this.events.onClose?.();
         const listeners = [...this.terminalCloseListeners];
@@ -1133,8 +1230,13 @@ export class H1ServerConnection implements ProtocolConnection {
     }
     destroy(): void { this.close(); }
     /** Last request on this connection: the response must carry Connection: close. */
-    disableKeepAlive(): void { this.forceClose = true; this.keepAlive = false; }
+    disableKeepAlive(): void {
+        this.forceClose = true;
+        this.keepAlive = false;
+        if (this.response) this.response.keepAlive = false;
+    }
     markUpgraded(): void {
+        this.response?.detach();
         this.responseReadCleanup?.();
         if (this.pendingInput) {
             this.upgradeLeftover = this.upgradeLeftover

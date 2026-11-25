@@ -92,9 +92,13 @@ export class H2Stream implements ProtocolStream {
     /** We closed/aborted this stream, so a code-0 close is not the peer truncating a body. */
     private locallyEnded = false;
     private closed = false;
-    private headSent = false;
     private finalHeadSent = false;
     private outputEnded = false;
+    private outputSerialized = false;
+    private outputSent = false;
+    private outputWaiter: PromiseWithResolvers<void> | null = null;
+    private bodyCancelled = false;
+    private closeNotified = false;
     private messageWaiters: Array<{
         resolve: (v: RawRequest | RawResponse) => void;
         reject: (e: Error) => void;
@@ -126,25 +130,25 @@ export class H2Stream implements ProtocolStream {
     acceptData(chunk: Uint8Array, endStream: boolean): void {
         // Already failed/closed: drop, or a peer ignoring our RST refills to the cap and trips it again, forever.
         if (this.streamError || this.closed || this.ended) return;
-        if (chunk.byteLength > 0) {
+        if (chunk.byteLength > 0 && !this.bodyCancelled) {
             this.chunks.push(chunk);
             this.buffered += chunk.byteLength;
             // Server only: the client merges the whole response, so capping it would cap download size.
             if (this.isServer && this.buffered > MAX_BUFFERED_BODY_BYTES) {
                 // The window refills itself, so killing the stream is the only way to stop the flood.
                 this.discardBuffer();
-                this.setStreamError(Object.assign(
+                const error = Object.assign(
                     new Error(
                         `HTTP/2 stream ${this.id} buffered body exceeds ${MAX_BUFFERED_BODY_BYTES} bytes`,
                     ),
                     { code: 'ERR_HTTP2_STREAM_ERROR' },
-                ));
-                this.ended = true;
-                this.closed = true;
+                );
                 this.locallyEnded = true;
-                this.conn.resetStream(this.id, 'FLOW_CONTROL_ERROR');
-                this.wakeData();
-                this.tryResolveMessage();
+                try {
+                    this.finish(error);
+                } finally {
+                    this.conn.resetStream(this.id, 'FLOW_CONTROL_ERROR');
+                }
                 return;
             }
         }
@@ -158,6 +162,43 @@ export class H2Stream implements ProtocolStream {
         this.chunks = [];
         this.bodyCursor = 0;
         this.buffered = 0;
+    }
+
+    cancelBody(): void {
+        this.bodyCancelled = true;
+        this.discardBuffer();
+        this.wakeData();
+        this.finishCancelledInput();
+    }
+
+    private finishCancelledInput(): void {
+        // A reset before the response's last frame would discard pending DATA.
+        if (this.bodyCancelled && this.outputSerialized && !this.endStreamSeen && !this.closed) {
+            this.locallyEnded = true;
+            this.conn.session.reset(this.id, 0);
+        }
+    }
+
+    acceptLocalEnd(written: Promise<void>): void {
+        this.outputSerialized = true;
+        void written.then(() => {
+            if (this.streamError) return;
+            this.outputSent = true;
+            const waiter = this.outputWaiter;
+            this.outputWaiter = null;
+            waiter?.resolve();
+            if (this.closed) this.notifyClose();
+        }, error => this.acceptConnectionError(error instanceof Error ? error : new Error(String(error))));
+        this.finishCancelledInput();
+    }
+
+    waitForLocalEnd(): Promise<void> {
+        if (this.outputSent) return Promise.resolve();
+        if (this.streamError) return Promise.reject(this.streamError);
+        if (this.closed && !this.outputSerialized) return Promise.reject(Object.assign(
+            new Error('HTTP/2 stream already closed'), { code: 'ECONNRESET' },
+        ));
+        return (this.outputWaiter ??= Promise.withResolvers<void>()).promise;
     }
 
     acceptTrailers(headers: H2Header[], flags: number): void {
@@ -183,44 +224,59 @@ export class H2Stream implements ProtocolStream {
     }
 
     acceptClose(errorCode: number): void {
+        let error: Error | undefined;
         if (errorCode !== 0) {
-            this.setStreamError(Object.assign(
+            error = Object.assign(
                 new Error(`HTTP/2 stream closed with error code ${errorCode}`),
                 { code: 'ERR_HTTP2_STREAM_ERROR', errno: errorCode },
-            ));
+            );
         } else if (!this.endStreamSeen && !this.locallyEnded && (this.headers !== null || !this.isServer)) {
             // Closed without END_STREAM: RST_STREAM(0) mid-body must not read as a clean finish.
-            this.setStreamError(Object.assign(
+            error = Object.assign(
                 new Error(
                     `HTTP/2 stream ${this.id} closed without END_STREAM: request body truncated`,
                 ),
                 { code: 'ECONNRESET' },
-            ));
+            );
         }
-        this.closed = true;
-        this.ended = true;
-        const waiters = this.closeWaiters.splice(0);
-        for (const waiter of waiters) waiter();
-        this.wakeData();
-        this.tryResolveMessage();
+        this.finish(error);
     }
 
     acceptConnectionError(error: Error): void {
-        this.setStreamError(error);
-        this.closed = true;
-        this.ended = true;
-        const waiters = this.closeWaiters.splice(0);
-        for (const waiter of waiters) waiter();
-        this.wakeData();
-        this.tryResolveMessage();
+        this.finish(error);
     }
 
-    private setStreamError(error: Error): void {
-        if (this.streamError) return;
-        this.streamError = error;
-        this.headerWaiters = [];
-        const listeners = this.errorListeners.splice(0);
-        for (const listener of listeners) listener(error);
+    private finish(error?: Error): void {
+        this.streamError ??= error ?? null;
+        this.closed = true;
+        this.ended = true;
+        if (this.streamError) this.headerWaiters = [];
+        if (this.streamError || !this.outputSerialized) this.rejectPendingOutput();
+        this.wakeData();
+        this.tryResolveMessage();
+        try {
+            if (this.streamError) {
+                const listeners = this.errorListeners.splice(0);
+                for (const listener of listeners) listener(this.streamError);
+            }
+        } finally {
+            if (this.streamError || !this.outputSerialized || this.outputSent) this.notifyClose();
+        }
+    }
+
+    private notifyClose(): void {
+        if (this.closeNotified) return;
+        this.closeNotified = true;
+        const waiters = this.closeWaiters.splice(0);
+        for (const waiter of waiters) waiter();
+    }
+
+    private rejectPendingOutput(): void {
+        const waiter = this.outputWaiter;
+        this.outputWaiter = null;
+        waiter?.reject(this.streamError ?? Object.assign(
+            new Error('HTTP/2 stream closed before output completed'), { code: 'ECONNRESET' },
+        ));
     }
 
     private wakeData(): void {
@@ -286,7 +342,7 @@ export class H2Stream implements ProtocolStream {
     }
 
     whenClosed(cb: () => void): () => void {
-        if (this.closed) {
+        if (this.closeNotified) {
             cb();
             return () => {};
         }
@@ -327,7 +383,7 @@ export class H2Stream implements ProtocolStream {
                 this.bodyCursor = 0;
             }
             if (this.streamError) throw this.streamError;
-            if (this.ended || this.closed) return;
+            if (this.ended || this.closed || this.bodyCancelled) return;
             await new Promise<void>(r => this.dataWaiters.push(r));
         }
     }
@@ -341,6 +397,14 @@ export class H2Stream implements ProtocolStream {
 
     get remoteEnded(): boolean {
         return this.ended || this.closed;
+    }
+
+    get localEnded(): boolean {
+        return this.outputEnded;
+    }
+
+    get localComplete(): boolean {
+        return this.outputSent;
     }
 
     get headerList(): H2Header[] | null {
@@ -365,7 +429,6 @@ export class H2Stream implements ProtocolStream {
             ];
             // client stream already created via request(); this path is for createStream + writeHead
             const end = !data.body;
-            this.headSent = true;
             sess.respond(this.id, headers, end);
             this.finalHeadSent = true;
             if (end) this.outputEnded = true;
@@ -377,7 +440,6 @@ export class H2Stream implements ProtocolStream {
             const informational = data.status >= 100 && data.status < 200;
             if (!informational && this.finalHeadSent) throw new Error('HTTP/2 headers already sent');
             const end = data.body === null || data.body.byteLength === 0;
-            this.headSent = true;
             sess.respond(this.id, headers, informational ? false : end);
             if (informational) return;
             this.finalHeadSent = true;
@@ -399,14 +461,12 @@ export class H2Stream implements ProtocolStream {
         if (data && data.byteLength > 0) {
             if (!this.finalHeadSent && this.isServer) {
                 this.conn.session.respond(this.id, [[':status', '200']], false);
-                this.headSent = true;
                 this.finalHeadSent = true;
             }
             this.conn.session.write(this.id, data, true);
             this.outputEnded = true;
         } else if (!this.finalHeadSent && this.isServer) {
             this.conn.session.respond(this.id, [[':status', '200']], true);
-            this.headSent = true;
             this.finalHeadSent = true;
             this.outputEnded = true;
         } else {
@@ -421,7 +481,6 @@ export class H2Stream implements ProtocolStream {
         const status = Number(headers.find(([name]) => name === ':status')?.[1] ?? 0);
         const informational = status >= 100 && status < 200;
         if (!informational && this.finalHeadSent) throw new Error('HTTP/2 headers already sent');
-        this.headSent = true;
         this.conn.session.respond(this.id, headers, informational ? false : endStream);
         if (!informational) {
             this.finalHeadSent = true;
@@ -430,9 +489,9 @@ export class H2Stream implements ProtocolStream {
     }
 
     /** Client: headers already submitted via session.request. */
-    markHeadSent(): void {
-        this.headSent = true;
+    markHeadSent(endStream: boolean): void {
         this.finalHeadSent = true;
+        this.outputEnded = endStream;
     }
 
     sendData(data: Uint8Array, endStream = false): void {
@@ -464,7 +523,11 @@ export class H2Connection implements ProtocolConnection {
     private readonly socket: TcpSocket;
     private readonly isServer: boolean;
     private readonly dataFrameType: number;
+    private readonly headersFrameType: number;
     private readonly streams = new Map<number, H2Stream>();
+    private readonly pendingOutputs = new Set<H2Stream>();
+    private writeTail: Promise<void> = Promise.resolve();
+    private writeError: Error | null = null;
     private events: ProtocolConnectionEvents = {
         onstream: null,
         onError: null,
@@ -474,8 +537,7 @@ export class H2Connection implements ProtocolConnection {
     };
     private _closed = false;
     private draining = false;
-    /** Cleared the first time consume() reports the native session refills windows itself. */
-    private manualWindow = true;
+    private drainPending = false;
     /** Node-level stream open hook (server). */
     onStreamOpen: ((stream: H2Stream) => void) | null = null;
     /** Client: response headers for a stream. */
@@ -487,6 +549,7 @@ export class H2Connection implements ProtocolConnection {
         this.secure = secure;
         const h2 = requireH2();
         this.dataFrameType = h2.constants.DATA;
+        this.headersFrameType = h2.constants.HEADERS;
         this.session = new h2.Session(isServer, settings);
         this.wireSession();
         this.wireSocket();
@@ -496,8 +559,13 @@ export class H2Connection implements ProtocolConnection {
         const sess = this.session;
         // onsend must be set first: the C session queues preface/SETTINGS until then.
         sess.onsend = (chunk: Uint8Array) => {
-            void this.socket.write(ownedBytes(chunk)).catch(e => {
-                this.events.onError?.(e instanceof Error ? e : new Error(String(e)));
+            const bytes = ownedBytes(chunk);
+            this.writeTail = this.writeTail.then(() => this.socket.write(bytes));
+            void this.writeTail.catch(e => {
+                if (this.writeError) return;
+                this.writeError = e instanceof Error ? e : new Error(String(e));
+                if (this._closed) return;
+                this.destroy(this.writeError);
             });
         };
         sess.onstream = (streamId: number, headers: H2Header[], flags: number) => {
@@ -516,16 +584,7 @@ export class H2Connection implements ProtocolConnection {
             }
         };
         sess.ondata = (streamId: number, chunk: Uint8Array, endStream: boolean) => {
-            const stream = this.streams.get(streamId);
-            if (stream) stream.acceptData(chunk, endStream);
-            // consume() only applies without native auto-WINDOW_UPDATE; try once, then stop asking.
-            if (chunk.byteLength > 0 && this.manualWindow) {
-                try {
-                    this.session.consume(streamId, chunk.byteLength);
-                } catch {
-                    this.manualWindow = false;
-                }
-            }
+            this.streams.get(streamId)?.acceptData(chunk, endStream);
         };
         sess.onheaders = (streamId: number, headers: H2Header[], flags: number) => {
             const stream = this.streams.get(streamId);
@@ -541,11 +600,24 @@ export class H2Connection implements ProtocolConnection {
             if (frameType !== this.dataFrameType || !(flags & END_STREAM)) return;
             this.streams.get(streamId)?.acceptEnd();
         };
+        sess.onframesent = (frameType: number, streamId: number, flags: number) => {
+            if ((frameType === this.dataFrameType || frameType === this.headersFrameType)
+                && (flags & END_STREAM)) {
+                const stream = this.streams.get(streamId);
+                if (!stream) return;
+                this.pendingOutputs.add(stream);
+                stream.acceptLocalEnd(this.writeTail);
+                void this.writeTail.then(() => this.pendingOutputs.delete(stream), () => this.pendingOutputs.delete(stream));
+            }
+        };
         sess.onclose = (streamId: number, errorCode: number) => {
             const stream = this.streams.get(streamId);
-            if (stream) stream.acceptClose(errorCode);
             this.streams.delete(streamId);
-            if (this.draining && this.streams.size === 0) this.close();
+            try {
+                stream?.acceptClose(errorCode);
+            } finally {
+                this.finishDrain();
+            }
         };
         sess.ongoaway = () => {
             this.events.onGoaway?.();
@@ -568,23 +640,26 @@ export class H2Connection implements ProtocolConnection {
                 try {
                     this.session.receive(data);
                 } catch (e) {
-                    this.events.onError?.(e instanceof Error ? e : new Error(String(e)));
-                    this.destroy();
+                    this.destroy(e instanceof Error ? e : new Error(String(e)));
                 }
             },
-            err => {
-                this.events.onError?.(err);
-                this.destroy();
-            },
+            err => this.destroy(err),
         );
     }
 
     /** Client: open a request stream. */
     request(headers: H2Header[], endStream = false): H2Stream {
-        const id = this.session.request(headers, endStream);
+        // request() flushes synchronously, so register before its frame callbacks.
+        const id = this.session.nextStreamId;
         const stream = new H2Stream(this, id, false);
-        stream.markHeadSent();
+        stream.markHeadSent(endStream);
         this.streams.set(id, stream);
+        try {
+            this.session.request(headers, endStream);
+        } catch (error) {
+            this.streams.delete(id);
+            throw error;
+        }
         return stream;
     }
 
@@ -625,7 +700,21 @@ export class H2Connection implements ProtocolConnection {
         if (this._closed) return;
         this.draining = true;
         this.goaway();
-        if (this.streams.size === 0) this.close();
+        this.finishDrain();
+    }
+
+    private finishDrain(): void {
+        if (!this.draining || this._closed || this.streams.size !== 0 || this.drainPending) return;
+        this.drainPending = true;
+        // Leave native callbacks before capturing the tail: they may queue RST/GOAWAY.
+        void Promise.resolve().then(async () => {
+            for (;;) {
+                const tail = this.writeTail;
+                await tail;
+                if (tail === this.writeTail) break;
+            }
+            if (!this._closed && this.streams.size === 0) this.close();
+        }).catch(() => this.destroy()).finally(() => { this.drainPending = false; });
     }
 
     /**
@@ -649,39 +738,46 @@ export class H2Connection implements ProtocolConnection {
 
     close(): void {
         if (this._closed) return;
-        this._closed = true;
-        try {
-            this.session.goaway(0);
-        } catch {
-            //
+        if (!this.draining) {
+            try {
+                this.session.goaway(0);
+            } catch {
+                //
+            }
         }
-        try {
-            this.session.destroy();
-        } catch {
-            //
-        }
-        for (const stream of this.streams.values()) {
-            stream.acceptConnectionError(new Error('HTTP/2 connection closed'));
-        }
-        this.streams.clear();
-        this.socket.close();
-        this.events.onClose?.();
+        this.destroy();
     }
 
-    destroy(): void {
+    destroy(error?: Error): void {
         if (this._closed) return;
         this._closed = true;
+        const fault = error ?? this.writeError ?? Object.assign(new Error('HTTP/2 connection terminated'), { code: 'ECONNRESET' });
+        const streams = new Set([...this.streams.values(), ...this.pendingOutputs]);
+        this.pendingOutputs.clear();
+        this.streams.clear();
+        const failures: unknown[] = [];
         try {
             this.session.destroy();
-        } catch {
-            //
+        } catch (failure) {
+            failures.push(failure);
         }
-        for (const stream of this.streams.values()) {
-            stream.acceptConnectionError(new Error('HTTP/2 connection terminated'));
+        for (const stream of streams) {
+            try {
+                stream.acceptConnectionError(fault);
+            } catch (failure) {
+                failures.push(failure);
+            }
         }
-        this.streams.clear();
-        this.socket.close();
-        this.events.onClose?.();
+        try {
+            this.socket.close();
+        } finally {
+            try {
+                if (error && !TcpSocket.isDisconnectError(error)) this.events.onError?.(error);
+            } finally {
+                this.events.onClose?.();
+            }
+        }
+        if (failures.length) throw failures[0];
     }
 }
 

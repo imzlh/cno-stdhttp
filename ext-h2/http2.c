@@ -24,9 +24,34 @@
 
 #include "http2.h"
 
-#include <threads.h>
+#define H2_MAX_CUSTOM_SETTINGS 10
+#define H2_MAX_SETTINGS (7 + H2_MAX_CUSTOM_SETTINGS)
 
-_Thread_local JSClassID h2session_class_id;
+typedef struct {
+    uint16_t id;
+    uint32_t value;
+} H2CustomSetting;
+
+typedef struct {
+    H2CustomSetting *entries;
+    size_t count;
+    size_t capacity;
+} H2CustomSettings;
+
+typedef struct H2PendingSettings {
+    H2CustomSettings custom;
+    struct H2PendingSettings *next;
+} H2PendingSettings;
+
+typedef struct {
+    H2Session session;
+    H2CustomSettings local;
+    H2CustomSettings remote;
+    H2PendingSettings *pending_local;
+    H2PendingSettings *pending_local_tail;
+} H2SessionState;
+
+static JSClassID h2session_class_id;
 
 static void data_src_free_stream(H2Session *s, int32_t stream_id);
 static int data_src_complete_frame(H2Session *s, int32_t stream_id);
@@ -76,6 +101,169 @@ static uint8_t *unpack_buffer(JSContext *ctx, JSValue v,
 
 static inline H2Session *h2_get(JSContext *ctx, JSValue v) {
     return JS_GetOpaque2(ctx, v, h2session_class_id);
+}
+
+static inline H2SessionState *h2_state(H2Session *s) {
+    return (H2SessionState *)s;
+}
+
+static void h2_custom_settings_free(H2CustomSettings *settings) {
+    free(settings->entries);
+    settings->entries = NULL;
+    settings->count = 0;
+    settings->capacity = 0;
+}
+
+static int h2_custom_settings_reserve(JSContext *ctx,
+                                      H2CustomSettings *settings,
+                                      size_t extra) {
+    if (extra > SIZE_MAX - settings->count) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    size_t required = settings->count + extra;
+    if (required <= settings->capacity) return 0;
+    size_t capacity = settings->capacity ? settings->capacity : H2_MAX_CUSTOM_SETTINGS;
+    while (capacity < required) {
+        if (capacity > SIZE_MAX / 2) {
+            capacity = required;
+            break;
+        }
+        capacity *= 2;
+    }
+    if (capacity > SIZE_MAX / sizeof(*settings->entries)) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    H2CustomSetting *entries = realloc(settings->entries,
+                                       capacity * sizeof(*entries));
+    if (!entries) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    settings->entries = entries;
+    settings->capacity = capacity;
+    return 0;
+}
+
+static int h2_is_standard_setting(uint32_t id) {
+    switch (id) {
+    case NGHTTP2_SETTINGS_HEADER_TABLE_SIZE:
+    case NGHTTP2_SETTINGS_ENABLE_PUSH:
+    case NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS:
+    case NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE:
+    case NGHTTP2_SETTINGS_MAX_FRAME_SIZE:
+    case NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE:
+    case NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int h2_custom_settings_reserve_entries(JSContext *ctx,
+                                               H2CustomSettings *settings,
+                                               const nghttp2_settings_entry *iv,
+                                               size_t niv) {
+    size_t extra = 0;
+    for (size_t i = 0; i < niv; i++) {
+        if (!h2_is_standard_setting((uint32_t)iv[i].settings_id)) extra++;
+    }
+    return h2_custom_settings_reserve(ctx, settings, extra);
+}
+
+static void h2_custom_settings_update(H2CustomSettings *settings,
+                                     const nghttp2_settings_entry *iv,
+                                     size_t niv) {
+    for (size_t i = 0; i < niv; i++) {
+        uint32_t id = (uint32_t)iv[i].settings_id;
+        if (h2_is_standard_setting(id)) continue;
+        size_t index = 0;
+        while (index < settings->count && settings->entries[index].id != id)
+            index++;
+        if (index == settings->count) {
+            settings->entries[index].id = (uint16_t)id;
+            settings->count++;
+        }
+        settings->entries[index].value = iv[i].value;
+    }
+}
+
+static H2PendingSettings *h2_pending_settings_new(JSContext *ctx,
+                                                  const nghttp2_settings_entry *iv,
+                                                  size_t niv) {
+    H2PendingSettings *pending = calloc(1, sizeof(*pending));
+    if (!pending) {
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    size_t custom_count = 0;
+    for (size_t i = 0; i < niv; i++) {
+        if (!h2_is_standard_setting((uint32_t)iv[i].settings_id)) custom_count++;
+    }
+    if (h2_custom_settings_reserve(ctx, &pending->custom, custom_count) < 0) {
+        free(pending);
+        return NULL;
+    }
+    h2_custom_settings_update(&pending->custom, iv, niv);
+    return pending;
+}
+
+static void h2_pending_settings_free(H2PendingSettings *pending) {
+    if (!pending) return;
+    h2_custom_settings_free(&pending->custom);
+    free(pending);
+}
+
+static void h2_pending_settings_discard_all(H2SessionState *state) {
+    while (state->pending_local) {
+        H2PendingSettings *pending = state->pending_local;
+        state->pending_local = pending->next;
+        h2_pending_settings_free(pending);
+    }
+    state->pending_local_tail = NULL;
+}
+
+static void h2_pending_settings_append(H2SessionState *state,
+                                       H2PendingSettings *pending) {
+    pending->next = NULL;
+    if (state->pending_local_tail) {
+        state->pending_local_tail->next = pending;
+    } else {
+        state->pending_local = pending;
+    }
+    state->pending_local_tail = pending;
+}
+
+static int h2_custom_settings_apply(H2CustomSettings *settings,
+                                    const H2CustomSettings *delta) {
+    if (delta->count > settings->capacity - settings->count) return -1;
+    for (size_t i = 0; i < delta->count; i++) {
+        size_t index = 0;
+        while (index < settings->count &&
+               settings->entries[index].id != delta->entries[i].id)
+            index++;
+        if (index == settings->count) {
+            settings->entries[index].id = delta->entries[i].id;
+            settings->count++;
+        }
+        settings->entries[index].value = delta->entries[i].value;
+    }
+    return 0;
+}
+
+static int h2_pending_settings_ack(H2Session *session) {
+    H2SessionState *state = h2_state(session);
+    H2PendingSettings *pending = state->pending_local;
+    if (!pending) return 0;
+    if (h2_custom_settings_reserve(session->ctx, &state->local,
+                                   pending->custom.count) < 0)
+        return -1;
+    state->pending_local = pending->next;
+    if (!state->pending_local) state->pending_local_tail = NULL;
+    int rc = h2_custom_settings_apply(&state->local, &pending->custom);
+    h2_pending_settings_free(pending);
+    return rc;
 }
 
 /* ── H2StreamData ─────────────────────────────────────────────── */
@@ -277,39 +465,55 @@ static int cb_frame_recv(nghttp2_session *ng, const nghttp2_frame *frame,
         JSValue argv[3] = { JS_NewInt32(ctx, sid),
                             JS_DupValue(ctx, sd->headers),
                             JS_NewInt32(ctx, frame->hd.flags) };
-        call_rc = h2_call_cb(ctx, s->callbacks[idx], 3, argv);
+        call_rc = h2_call_cb(s, s->callbacks[idx], 3, argv);
         for (int i = 0; i < 3; i++) JS_FreeValue(ctx, argv[i]);
         break;
     }
     case NGHTTP2_SETTINGS: {
+        if (frame->hd.flags & NGHTTP2_FLAG_ACK) {
+            if (h2_pending_settings_ack(s) < 0)
+                return NGHTTP2_ERR_CALLBACK_FAILURE;
+        } else {
+            H2CustomSettings *remote = &h2_state(s)->remote;
+            if (h2_custom_settings_reserve_entries(ctx, remote,
+                                                   frame->settings.iv,
+                                                   frame->settings.niv) < 0)
+                return NGHTTP2_ERR_CALLBACK_FAILURE;
+            h2_custom_settings_update(remote, frame->settings.iv,
+                                      frame->settings.niv);
+        }
         JSValue v = JS_NewBool(ctx, frame->hd.flags & NGHTTP2_FLAG_ACK);
-        call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_SETTINGS], 1, &v);
+        call_rc = h2_call_cb(s, s->callbacks[H2_CB_SETTINGS], 1, &v);
         JS_FreeValue(ctx, v);
         break;
     }
     case NGHTTP2_PING: {
         JSValue argv[2] = { JS_NewBool(ctx,  frame->hd.flags & NGHTTP2_FLAG_ACK),
-                            JS_NewArrayBufferCopy(ctx, frame->ping.opaque_data, 8) };
-        call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_PING], 2, argv);
+                            JS_NewUint8ArrayCopy(ctx, frame->ping.opaque_data, 8) };
+        if (JS_IsException(argv[1])) {
+            JS_FreeValue(ctx, argv[0]);
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
+        }
+        call_rc = h2_call_cb(s, s->callbacks[H2_CB_PING], 2, argv);
         JS_FreeValue(ctx, argv[0]); JS_FreeValue(ctx, argv[1]);
         break;
     }
     case NGHTTP2_GOAWAY: {
         JSValue opaque = frame->goaway.opaque_data_len
-            ? JS_NewArrayBufferCopy(ctx, frame->goaway.opaque_data,
+            ? JS_NewUint8ArrayCopy(ctx, frame->goaway.opaque_data,
                                     frame->goaway.opaque_data_len)
             : JS_NULL;
         JSValue argv[3] = { JS_NewInt32(ctx, (int32_t)frame->goaway.error_code),
                             JS_NewInt32(ctx, frame->goaway.last_stream_id),
                             opaque };
-        call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_GOAWAY], 3, argv);
+        call_rc = h2_call_cb(s, s->callbacks[H2_CB_GOAWAY], 3, argv);
         for (int i = 0; i < 3; i++) JS_FreeValue(ctx, argv[i]);
         break;
     }
     case NGHTTP2_WINDOW_UPDATE: {
         JSValue argv[2] = { JS_NewInt32(ctx, sid),
                             JS_NewInt32(ctx, frame->window_update.window_size_increment) };
-        call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_WND], 2, argv);
+        call_rc = h2_call_cb(s, s->callbacks[H2_CB_WND], 2, argv);
         JS_FreeValue(ctx, argv[0]); JS_FreeValue(ctx, argv[1]);
         break;
     }
@@ -321,7 +525,7 @@ static int cb_frame_recv(nghttp2_session *ng, const nghttp2_frame *frame,
                             JS_NewUint8ArrayCopy(ctx, (const uint8_t *)"", 0),
                             JS_TRUE };
         if (JS_IsException(argv[1])) return NGHTTP2_ERR_CALLBACK_FAILURE;
-        call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_DATA], 3, argv);
+        call_rc = h2_call_cb(s, s->callbacks[H2_CB_DATA], 3, argv);
         for (int i = 0; i < 3; i++) JS_FreeValue(ctx, argv[i]);
         break;
     }
@@ -331,7 +535,7 @@ static int cb_frame_recv(nghttp2_session *ng, const nghttp2_frame *frame,
         JSValue argv[3] = { JS_NewInt32(ctx, sid),
                             JS_NewInt32(ctx, pid),
                             sd ? JS_DupValue(ctx, sd->headers) : JS_NewArray(ctx) };
-        call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_PUSH], 3, argv);
+        call_rc = h2_call_cb(s, s->callbacks[H2_CB_PUSH], 3, argv);
         for (int i = 0; i < 3; i++) JS_FreeValue(ctx, argv[i]);
         break;
     }
@@ -345,7 +549,7 @@ static int cb_frame_recv(nghttp2_session *ng, const nghttp2_frame *frame,
     JSValue raw[3] = { JS_NewInt32(ctx, frame->hd.type),
                        JS_NewInt32(ctx, sid),
                        JS_NewInt32(ctx, frame->hd.flags) };
-    call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_FRAME], 3, raw);
+    call_rc = h2_call_cb(s, s->callbacks[H2_CB_FRAME], 3, raw);
     for (int i = 0; i < 3; i++) JS_FreeValue(ctx, raw[i]);
     return call_rc < 0 ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
 }
@@ -366,7 +570,7 @@ static int cb_frame_send(nghttp2_session *ng, const nghttp2_frame *frame,
     JSValue argv[3] = { JS_NewInt32(ctx, frame->hd.type),
                         JS_NewInt32(ctx, frame->hd.stream_id),
                         JS_NewInt32(ctx, frame->hd.flags) };
-    int call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_FRAMESENT], 3, argv);
+    int call_rc = h2_call_cb(s, s->callbacks[H2_CB_FRAMESENT], 3, argv);
     for (int i = 0; i < 3; i++) JS_FreeValue(ctx, argv[i]);
     return call_rc < 0 ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
 }
@@ -394,7 +598,7 @@ static int cb_data_chunk(nghttp2_session *ng, uint8_t flags, int32_t sid,
     JSValue argv[3] = { JS_NewInt32(ctx, sid),
                         JS_NewUint8ArrayCopy(ctx, data, len),
                         JS_FALSE };
-    int call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_DATA], 3, argv);
+    int call_rc = h2_call_cb(s, s->callbacks[H2_CB_DATA], 3, argv);
     for (int i = 0; i < 3; i++) JS_FreeValue(ctx, argv[i]);
     return call_rc < 0 ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
 }
@@ -408,7 +612,7 @@ static int cb_stream_close(nghttp2_session *ng, int32_t sid,
     nghttp2_session_set_stream_user_data(ng, sid, NULL);
     JSValue argv[2] = { JS_NewInt32(ctx, sid),
                         JS_NewInt32(ctx, (int32_t)error_code) };
-    int call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_CLOSE], 2, argv);
+    int call_rc = h2_call_cb(s, s->callbacks[H2_CB_CLOSE], 2, argv);
     JS_FreeValue(ctx, argv[0]); JS_FreeValue(ctx, argv[1]);
     return call_rc < 0 ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
 }
@@ -420,7 +624,7 @@ static int cb_error(nghttp2_session *ng, int code,
     JSContext *ctx = s->ctx;
     JSValue argv[2] = { JS_NewInt32(ctx, code),
                         JS_NewStringLen(ctx, msg, len) };
-    int call_rc = h2_call_cb(ctx, s->callbacks[H2_CB_ERROR], 2, argv);
+    int call_rc = h2_call_cb(s, s->callbacks[H2_CB_ERROR], 2, argv);
     JS_FreeValue(ctx, argv[0]); JS_FreeValue(ctx, argv[1]);
     return call_rc < 0 ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
 }
@@ -436,6 +640,9 @@ static void h2session_finalizer(JSRuntime *rt, JSValue val) {
     header_end_free_all(s);
     sd_free_all_rt(s, rt);
     for (int i = 0; i < H2_CB_COUNT; i++) JS_FreeValueRT(rt, s->callbacks[i]);
+    h2_custom_settings_free(&h2_state(s)->local);
+    h2_custom_settings_free(&h2_state(s)->remote);
+    h2_pending_settings_discard_all(h2_state(s));
     free(s);
 }
 
@@ -476,6 +683,92 @@ static int h2_add_setting(JSContext *ctx, JSValue obj, const char *key,
     return 0;
 }
 
+static int h2_custom_setting_id(JSContext *ctx, JSAtom atom, uint16_t *id) {
+    JSValue key = JS_AtomToString(ctx, atom);
+    if (JS_IsException(key)) return -1;
+    size_t length;
+    const char *text = JS_ToCStringLen(ctx, &length, key);
+    JS_FreeValue(ctx, key);
+    if (!text) return -1;
+    uint32_t value = 0;
+    int valid = length > 0;
+    for (size_t i = 0; valid && i < length; i++) {
+        unsigned char ch = (unsigned char)text[i];
+        if (ch < '0' || ch > '9') {
+            valid = 0;
+            break;
+        }
+        uint32_t digit = ch - '0';
+        if (value > (UINT16_MAX - digit) / 10) {
+            valid = 0;
+            break;
+        }
+        value = value * 10 + digit;
+    }
+    JS_FreeCString(ctx, text);
+    if (!valid || h2_is_standard_setting(value)) {
+        JS_ThrowTypeError(ctx, "invalid custom HTTP/2 setting id");
+        return -1;
+    }
+    *id = (uint16_t)value;
+    return 0;
+}
+
+static int h2_add_custom_settings(JSContext *ctx, JSValue obj,
+                                  nghttp2_settings_entry *iv, int *niv) {
+    JSValue custom = JS_GetPropertyStr(ctx, obj, "customSettings");
+    if (JS_IsException(custom)) return -1;
+    if (!JS_IsObject(custom)) {
+        JS_FreeValue(ctx, custom);
+        return 0;
+    }
+
+    JSPropertyEnum *properties = NULL;
+    uint32_t count = 0;
+    if (JS_GetOwnPropertyNames(ctx, &properties, &count, custom,
+                               JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
+        JS_FreeValue(ctx, custom);
+        return -1;
+    }
+    if (count > H2_MAX_CUSTOM_SETTINGS) {
+        JS_FreePropertyEnum(ctx, properties, count);
+        JS_FreeValue(ctx, custom);
+        JS_ThrowRangeError(ctx, "too many custom HTTP/2 settings");
+        return -1;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint16_t id;
+        if (h2_custom_setting_id(ctx, properties[i].atom, &id) < 0) goto fail;
+        JSValue value = JS_GetProperty(ctx, custom, properties[i].atom);
+        if (JS_IsException(value)) goto fail;
+        double number;
+        if (!JS_IsNumber(value) || JS_ToFloat64(ctx, &number, value) < 0 ||
+            number != number ||
+            number < 0 || number > UINT32_MAX ||
+            number != (double)(uint32_t)number) {
+            JS_FreeValue(ctx, value);
+            JS_ThrowTypeError(ctx, "invalid custom HTTP/2 setting value");
+            goto fail;
+        }
+        JS_FreeValue(ctx, value);
+        if (*niv >= H2_MAX_SETTINGS) {
+            JS_ThrowRangeError(ctx, "too many HTTP/2 settings");
+            goto fail;
+        }
+        iv[*niv].settings_id = id;
+        iv[(*niv)++].value = (uint32_t)number;
+    }
+    JS_FreePropertyEnum(ctx, properties, count);
+    JS_FreeValue(ctx, custom);
+    return 0;
+
+fail:
+    JS_FreePropertyEnum(ctx, properties, count);
+    JS_FreeValue(ctx, custom);
+    return -1;
+}
+
 static int h2_parse_settings(JSContext *ctx, JSValue obj,
                              nghttp2_settings_entry *iv, int *niv) {
     *niv = 0;
@@ -508,28 +801,50 @@ static int h2_parse_settings(JSContext *ctx, JSValue obj,
         iv[(*niv)++].value = enabled ? 1 : 0;
     }
     JS_FreeValue(ctx, enable_push);
-    return 0;
+
+    JSValue enable_connect = JS_GetPropertyStr(ctx, obj, "enableConnectProtocol");
+    if (JS_IsException(enable_connect)) return -1;
+    if (!JS_IsUndefined(enable_connect)) {
+        int enabled = JS_ToBool(ctx, enable_connect);
+        if (enabled < 0) {
+            JS_FreeValue(ctx, enable_connect);
+            return -1;
+        }
+        iv[*niv].settings_id = NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL;
+        iv[(*niv)++].value = enabled ? 1 : 0;
+    }
+    JS_FreeValue(ctx, enable_connect);
+    return h2_add_custom_settings(ctx, obj, iv, niv);
 }
 
 static JSValue h2_ng_error(JSContext *ctx, const char *operation, int rc) {
     if (JS_HasException(ctx)) return JS_EXCEPTION;
-    return JS_ThrowInternalError(ctx, "%s: %s", operation, nghttp2_strerror(rc));
+    return JS_ThrowPlainError(ctx, "%s: %s", operation, nghttp2_strerror(rc));
 }
 
 static JSValue js_h2_ctor(JSContext *ctx, JSValue new_target,
                            int argc, JSValue *argv) {
     (void)new_target;
     if (argc < 1)
-        return JS_ThrowTypeError(ctx, "Session(isServer[, settings])");
+        return JS_ThrowTypeError(ctx, "Session(isServer[, settings[, options]])");
     int is_server = JS_ToBool(ctx, argv[0]);
     if (is_server < 0) return JS_EXCEPTION;
-    H2Session *s = calloc(1, sizeof(*s));
-    if (!s) return JS_ThrowOutOfMemory(ctx);
+    int manual_window_update = 0;
+    if (argc >= 3 && !JS_IsUndefined(argv[2])) {
+        JSValue value = JS_GetPropertyStr(ctx, argv[2], "manualWindowUpdate");
+        if (JS_IsException(value)) return JS_EXCEPTION;
+        manual_window_update = JS_ToBool(ctx, value);
+        JS_FreeValue(ctx, value);
+        if (manual_window_update < 0) return JS_EXCEPTION;
+    }
+    H2SessionState *state = calloc(1, sizeof(*state));
+    if (!state) return JS_ThrowOutOfMemory(ctx);
+    H2Session *s = &state->session;
     s->ctx       = ctx;
     s->is_server = is_server;
     for (int i = 0; i < H2_CB_COUNT; i++) s->callbacks[i] = JS_NULL;
 
-    nghttp2_settings_entry iv[6];
+    nghttp2_settings_entry iv[H2_MAX_SETTINGS];
     int niv = 0;
     if (argc >= 2 && h2_parse_settings(ctx, argv[1], iv, &niv) < 0) {
         free(s);
@@ -552,9 +867,15 @@ static JSValue js_h2_ctor(JSContext *ctx, JSValue new_target,
     nghttp2_session_callbacks_set_on_stream_close_callback(cbs,    cb_stream_close);
     nghttp2_session_callbacks_set_error_callback2(cbs,             cb_error);
 
-    rc = s->is_server
-        ? nghttp2_session_server_new(&s->ngsession, cbs, s)
-        : nghttp2_session_client_new(&s->ngsession, cbs, s);
+    nghttp2_option *options = NULL;
+    rc = nghttp2_option_new(&options);
+    if (rc == 0) {
+        nghttp2_option_set_no_auto_window_update(options, manual_window_update);
+        rc = s->is_server
+            ? nghttp2_session_server_new2(&s->ngsession, cbs, s, options)
+            : nghttp2_session_client_new2(&s->ngsession, cbs, s, options);
+    }
+    nghttp2_option_del(options);
     nghttp2_session_callbacks_del(cbs);
     if (rc < 0) {
         free(s);
@@ -564,13 +885,40 @@ static JSValue js_h2_ctor(JSContext *ctx, JSValue new_target,
     /* Queue SETTINGS (+ client connection preface) only. Do not session_send
      * here: onsend is still unset, and h2_cb_send would claim bytes written
      * while dropping them — peers never see the preface and reset. */
+    H2PendingSettings *pending = h2_pending_settings_new(ctx, iv, (size_t)niv);
+    if (!pending) {
+        h2_destroy_now(s);
+        free(s);
+        return JS_EXCEPTION;
+    }
     rc = nghttp2_submit_settings(s->ngsession, NGHTTP2_FLAG_NONE,
                                  niv ? iv : NULL, (size_t)niv);
     if (rc < 0) {
+        h2_pending_settings_free(pending);
         h2_destroy_now(s);
         free(s);
         return h2_ng_error(ctx, "Session settings", rc);
     }
+    /* Node exposes custom initial settings as soon as the session exists.
+     * Keep the initial SETTINGS ACK pending for ordering, but publish this
+     * custom snapshot independently of that ACK. */
+    if (h2_custom_settings_reserve(ctx, &state->local,
+                                   pending->custom.count) < 0) {
+        h2_pending_settings_free(pending);
+        h2_destroy_now(s);
+        free(s);
+        return JS_EXCEPTION;
+    }
+    if (h2_custom_settings_apply(&state->local, &pending->custom) < 0) {
+        h2_pending_settings_free(pending);
+        h2_destroy_now(s);
+        free(s);
+        return JS_ThrowInternalError(ctx, "initial HTTP/2 settings overflow");
+    }
+    /* The queue node remains as the initial ACK marker; the session now owns
+     * the published snapshot, so this duplicate delta is no longer needed. */
+    h2_custom_settings_free(&pending->custom);
+    h2_pending_settings_append(state, pending);
 
     JSValue obj = JS_NewObjectClass(ctx, h2session_class_id);
     if (JS_IsException(obj)) {
@@ -624,7 +972,7 @@ static JSValue js_h2_receive(JSContext *ctx, JSValue this_val,
     JS_FreeValue(ctx, ab);
     if (s->native_depth != 0) {
         free(owned);
-        result = JS_ThrowInternalError(ctx, "receive cannot be called from an HTTP/2 callback");
+        result = JS_ThrowTypeError(ctx, "receive cannot be called from an HTTP/2 callback");
         goto done;
     }
     s->native_depth++;
@@ -705,11 +1053,6 @@ static JSValue js_h2_respond(JSContext *ctx, JSValue this_val,
         result = JS_EXCEPTION;
         goto done;
     }
-    if (pending_src_has_terminal(s, sid) ||
-        nghttp2_session_get_stream_local_close(ng, sid) == 1) {
-        result = JS_ThrowTypeError(ctx, "cannot respond after END_STREAM");
-        goto done;
-    }
     size_t nvlen;
     nghttp2_nv *nva;
     if (h2_headers_from_js(ctx, argv[1], &nva, &nvlen) < 0) {
@@ -724,6 +1067,12 @@ static JSValue js_h2_respond(JSContext *ctx, JSValue this_val,
     }
     if (s->destroy_pending) {
         h2_free_nva(nva, nvlen);
+        goto done;
+    }
+    if (pending_src_has_terminal(s, sid) ||
+        nghttp2_session_get_stream_local_close(ng, sid) == 1) {
+        h2_free_nva(nva, nvlen);
+        result = JS_ThrowTypeError(ctx, "cannot respond after END_STREAM");
         goto done;
     }
     H2HeaderEnd *header_end = end_stream ? header_end_alloc() : NULL;
@@ -990,6 +1339,9 @@ static void h2_destroy_now(H2Session *s) {
     trailer_src_free_all(s);
     header_end_free_all(s);
     sd_free_all(s);
+    h2_custom_settings_free(&h2_state(s)->local);
+    h2_custom_settings_free(&h2_state(s)->remote);
+    h2_pending_settings_discard_all(h2_state(s));
 }
 
 static int h2_operation_enter(H2Session *s, nghttp2_session **ng) {
@@ -1107,11 +1459,6 @@ static JSValue js_h2_trailers(JSContext *ctx, JSValue this_val,
         result = JS_EXCEPTION;
         goto done;
     }
-    if (pending_src_has_terminal(s, sid) ||
-        nghttp2_session_get_stream_local_close(ng, sid) == 1) {
-        result = JS_ThrowTypeError(ctx, "cannot send trailers after END_STREAM");
-        goto done;
-    }
     size_t nvlen;
     nghttp2_nv *nva;
     if (h2_headers_from_js(ctx, argv[1], &nva, &nvlen) < 0) {
@@ -1120,6 +1467,12 @@ static JSValue js_h2_trailers(JSContext *ctx, JSValue this_val,
     }
     if (s->destroy_pending) {
         h2_free_nva(nva, nvlen);
+        goto done;
+    }
+    if (pending_src_has_terminal(s, sid) ||
+        nghttp2_session_get_stream_local_close(ng, sid) == 1) {
+        h2_free_nva(nva, nvlen);
+        result = JS_ThrowTypeError(ctx, "cannot send trailers after END_STREAM");
         goto done;
     }
     if (!trailer_src_new(s, sid, nva, nvlen)) {
@@ -1189,9 +1542,6 @@ done:
     return result;
 }
 
-// Replenish the connection-level receive window so a peer that keeps sending is not
-// stalled once the app has consumed the data. Without this the default 65535-byte
-// window exhausts and all streams on the connection deadlock (nghttp2 flow-control pitfall).
 static JSValue js_h2_consume(JSContext *ctx, JSValue this_val,
                               int argc, JSValue *argv) {
     H2Session *s = h2_get(ctx, this_val);
@@ -1206,10 +1556,10 @@ static JSValue js_h2_consume(JSContext *ctx, JSValue this_val,
         result = JS_EXCEPTION; goto done;
     }
     if (s->destroy_pending || length <= 0) goto done;
-    int rc = nghttp2_session_consume(ng, streamId, length);
-    // A closed/unknown stream makes the per-stream call fail; fall back to connection-level
-    // consumption so the connection receive window is always replenished (deadlock guard).
-    if (rc < 0 && streamId != 0) rc = nghttp2_session_consume(ng, 0, length);
+    int rc = streamId == 0
+        ? nghttp2_session_consume_connection(ng, (size_t)length)
+        : nghttp2_session_consume(ng, streamId, (size_t)length);
+    if (rc == 0) rc = h2_session_send(s, ng);
     if (rc < 0) result = h2_ng_error(ctx, "consume", rc);
 done:
     h2_operation_leave(s);
@@ -1261,18 +1611,22 @@ static JSValue js_h2_configure(JSContext *ctx, JSValue this_val,
     nghttp2_session *ng;
     if (!h2_operation_enter(s, &ng)) return JS_UNDEFINED;
     JSValue result = JS_UNDEFINED;
-    nghttp2_settings_entry iv[6];
+    nghttp2_settings_entry iv[H2_MAX_SETTINGS];
     int niv;
     if (h2_parse_settings(ctx, argv[0], iv, &niv) < 0) {
         result = JS_EXCEPTION;
         goto done;
     }
     if (!niv || s->destroy_pending) goto done;
+    H2PendingSettings *pending = h2_pending_settings_new(ctx, iv, (size_t)niv);
+    if (!pending) { result = JS_EXCEPTION; goto done; }
     int rc = nghttp2_submit_settings(ng, NGHTTP2_FLAG_NONE, iv, (size_t)niv);
     if (rc < 0) {
+        h2_pending_settings_free(pending);
         result = h2_ng_error(ctx, "configure", rc);
         goto done;
     }
+    h2_pending_settings_append(h2_state(s), pending);
     rc = h2_session_send(s, ng);
     if (rc < 0) result = h2_ng_error(ctx, "configure flush", rc);
 done:
@@ -1423,6 +1777,71 @@ done:
 
 /* ── Live getters ─────────────────────────────────────────────── */
 
+static JSValue js_h2_settings(JSContext *ctx, JSValue this_val, int remote) {
+    H2Session *s = h2_get(ctx, this_val);
+    if (!s) return JS_EXCEPTION;
+    nghttp2_session *ng;
+    if (!h2_operation_enter(s, &ng)) return JS_UNDEFINED;
+    static const struct {
+        const char *name;
+        nghttp2_settings_id id;
+        int boolean;
+    } settings[] = {
+        { "headerTableSize", NGHTTP2_SETTINGS_HEADER_TABLE_SIZE, 0 },
+        { "enablePush", NGHTTP2_SETTINGS_ENABLE_PUSH, 1 },
+        { "initialWindowSize", NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 0 },
+        { "maxFrameSize", NGHTTP2_SETTINGS_MAX_FRAME_SIZE, 0 },
+        { "maxConcurrentStreams", NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 0 },
+        { "maxHeaderListSize", NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, 0 },
+        { "maxHeaderSize", NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, 0 },
+        { "enableConnectProtocol", NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL, 1 },
+    };
+    JSValue result = JS_NewObject(ctx);
+    if (JS_IsException(result)) goto done;
+    for (size_t index = 0; index < sizeof(settings) / sizeof(settings[0]); index++) {
+        uint32_t value = remote
+            ? nghttp2_session_get_remote_settings(ng, settings[index].id)
+            : nghttp2_session_get_local_settings(ng, settings[index].id);
+        JSValue property = settings[index].boolean ? JS_NewBool(ctx, value != 0) : JS_NewUint32(ctx, value);
+        if (JS_SetPropertyStr(ctx, result, settings[index].name, property) < 0) {
+            JS_FreeValue(ctx, result);
+            result = JS_EXCEPTION;
+            break;
+        }
+    }
+    if (!JS_IsException(result)) {
+        H2CustomSettings *custom = remote
+            ? &h2_state(s)->remote
+            : &h2_state(s)->local;
+        if (custom->count) {
+            JSValue values = JS_NewObject(ctx);
+            if (JS_IsException(values)) {
+                JS_FreeValue(ctx, result);
+                result = JS_EXCEPTION;
+            } else {
+                for (size_t index = 0; index < custom->count; index++) {
+                    if (JS_SetPropertyUint32(ctx, values,
+                                             custom->entries[index].id,
+                                             JS_NewUint32(ctx, custom->entries[index].value)) < 0) {
+                        JS_FreeValue(ctx, values);
+                        JS_FreeValue(ctx, result);
+                        result = JS_EXCEPTION;
+                        break;
+                    }
+                }
+                if (!JS_IsException(result) &&
+                    JS_SetPropertyStr(ctx, result, "customSettings", values) < 0) {
+                    JS_FreeValue(ctx, result);
+                    result = JS_EXCEPTION;
+                }
+            }
+        }
+    }
+done:
+    h2_operation_leave(s);
+    return result;
+}
+
 static JSValue js_h2_getter(JSContext *ctx, JSValue this_val, int magic) {
     H2Session *s = h2_get(ctx, this_val);
     if (!s) return JS_EXCEPTION;
@@ -1497,6 +1916,8 @@ static const JSCFunctionListEntry h2_proto[] = {
     JS_CGETSET_MAGIC_DEF("nextStreamId",js_h2_getter, NULL, H2_GET_NEXT_SID),
     JS_CGETSET_MAGIC_DEF("localWnd",    js_h2_getter, NULL, H2_GET_LOCAL_WND),
     JS_CGETSET_MAGIC_DEF("remoteWnd",   js_h2_getter, NULL, H2_GET_REMOTE_WND),
+    JS_CGETSET_MAGIC_DEF("localSettings", js_h2_settings, NULL, 0),
+    JS_CGETSET_MAGIC_DEF("remoteSettings", js_h2_settings, NULL, 1),
     /* callbacks */
     JS_CGETSET_MAGIC_DEF("onsend",      js_h2_get_cb, js_h2_set_cb, H2_CB_SEND),
     JS_CGETSET_MAGIC_DEF("onstream",    js_h2_get_cb, js_h2_set_cb, H2_CB_STREAM),
@@ -1517,8 +1938,14 @@ static const JSCFunctionListEntry h2_proto[] = {
 
 static JSValue make_constants(JSContext *ctx) {
     JSValue o = JS_NewObject(ctx);
+    if (JS_IsException(o)) return o;
     // strip all NGHTTP2_ prefix
-#define C(x) JS_SetPropertyStr(ctx, o, #x +8, JS_NewInt32(ctx, x))
+#define C(x) do { \
+    if (JS_SetPropertyStr(ctx, o, #x + 8, JS_NewInt32(ctx, x)) < 0) { \
+        JS_FreeValue(ctx, o); \
+        return JS_EXCEPTION; \
+    } \
+} while (0)
     C(NGHTTP2_NO_ERROR); C(NGHTTP2_PROTOCOL_ERROR); C(NGHTTP2_INTERNAL_ERROR);
     C(NGHTTP2_FLOW_CONTROL_ERROR); C(NGHTTP2_SETTINGS_TIMEOUT);
     C(NGHTTP2_STREAM_CLOSED); C(NGHTTP2_FRAME_SIZE_ERROR);
@@ -1550,21 +1977,48 @@ static JSValue make_constants(JSContext *ctx) {
 
 void h2_ns_init(JSContext *ctx, JSValue ns) {
     JSRuntime* rt = JS_GetRuntime(ctx);
-    JS_NewClassID(rt, &h2session_class_id);
-    JS_NewClass(JS_GetRuntime(ctx), h2session_class_id, &h2session_class);
+    if (!JS_NewClassID(rt, &h2session_class_id)) {
+        JS_ThrowInternalError(ctx, "cannot allocate HTTP/2 Session class ID");
+        return;
+    }
+    if (!JS_IsRegisteredClass(rt, h2session_class_id) &&
+        JS_NewClass(rt, h2session_class_id, &h2session_class) < 0) {
+        JS_ThrowOutOfMemory(ctx);
+        return;
+    }
 
     JSValue proto = JS_NewObject(ctx);
-    JS_SetPropertyFunctionList(ctx, proto, h2_proto, countof(h2_proto));
+    if (JS_IsException(proto)) return;
+    if (JS_SetPropertyFunctionList(ctx, proto, h2_proto, countof(h2_proto)) < 0) {
+        JS_FreeValue(ctx, proto);
+        return;
+    }
 
-    JSValue ctor = JS_NewCFunction2(ctx, js_h2_ctor, "Session", 2,
+    JSValue ctor = JS_NewCFunction2(ctx, js_h2_ctor, "Session", 3,
                                     JS_CFUNC_constructor, 0);
-    JS_SetConstructor(ctx, ctor, proto);
+    if (JS_IsException(ctor)) {
+        JS_FreeValue(ctx, proto);
+        return;
+    }
+    if (JS_SetConstructor(ctx, ctor, proto) < 0) {
+        JS_FreeValue(ctx, ctor);
+        JS_FreeValue(ctx, proto);
+        return;
+    }
     JS_SetClassProto(ctx, h2session_class_id, proto);
 
-    JS_SetPropertyStr(ctx, ns, "Session",   ctor);
-    JS_SetPropertyStr(ctx, ns, "constants", make_constants(ctx));
+    JSValue constants = make_constants(ctx);
+    if (JS_IsException(constants)) {
+        JS_FreeValue(ctx, ctor);
+        return;
+    }
+    if (JS_SetPropertyStr(ctx, ns, "Session", ctor) < 0) {
+        JS_FreeValue(ctx, constants);
+        return;
+    }
+    JS_SetPropertyStr(ctx, ns, "constants", constants);
 }
 
 #ifndef CJS_STATIC_LINK
-DEF_MODULE("ext:h2", h2_ns_init, false)
+DEF_MODULE("ext:h2", h2_ns_init, true)
 #endif

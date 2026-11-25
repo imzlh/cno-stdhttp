@@ -286,7 +286,11 @@ export class Server {
         this.drainPromise = new Promise<void>(resolve => { this.drainResolve = resolve; });
         this.listener?.close(); this.listener = null; this.listening = false;
         if (force) this.closeConnections();
-        else for (const conn of this.connections) this.applyDrainPolicy(conn);
+        else {
+            // Handshakes have no requests to drain and may never finish.
+            for (const socket of this.pendingConnections) socket.close();
+            for (const conn of this.connections) this.applyDrainPolicy(conn);
+        }
         this._completeDrain();
         return this.drainPromise;
     }

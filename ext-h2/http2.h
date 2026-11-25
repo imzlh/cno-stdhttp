@@ -111,8 +111,10 @@ struct H2Session {
 };
 
 /* ── tjs-style callback invoke ────────────────────────────────── */
-static inline int h2_call_cb(JSContext* ctx, JSValue cb,
+static inline int h2_call_cb(H2Session* session, JSValue cb,
     int argc, JSValue* argv) {
+    JSContext* ctx = session->ctx;
+    if (session->destroy_pending) return 0;
     if (JS_HasException(ctx)) return -1;
 
     JSValue holder = JS_DupValue(ctx, cb);
@@ -123,8 +125,7 @@ static inline int h2_call_cb(JSContext* ctx, JSValue cb,
         int is_array = JS_IsArray(holder);
         if (is_array <= 0) {
             JS_FreeValue(ctx, holder);
-            if (is_array < 0) TJS_DumpException(ctx);
-            return 0;
+            return is_array < 0 ? -1 : 0;
         }
         JSValue fn = JS_GetPropertyUint32(ctx, holder, 0);
         JSValue self = JS_UNDEFINED;
@@ -135,10 +136,9 @@ static inline int h2_call_cb(JSContext* ctx, JSValue cb,
         JS_FreeValue(ctx, self);
     }
     JS_FreeValue(ctx, holder);
-    if (JS_IsException(ret) || JS_HasException(ctx))
-        TJS_DumpException(ctx);
+    int failed = JS_IsException(ret) || JS_HasException(ctx);
     JS_FreeValue(ctx, ret);
-    return 0;
+    return failed ? -1 : 0;
 }
 
 static inline int h2_callback_is_set(JSContext* ctx, JSValue cb) {
@@ -172,7 +172,7 @@ static inline ssize_t h2_cb_send(nghttp2_session* ng, const uint8_t* data,
         JS_FreeValue(s->ctx, cb);
         return NGHTTP2_ERR_CALLBACK_FAILURE;
     }
-    int rc = h2_call_cb(s->ctx, cb, 1, &buf);
+    int rc = h2_call_cb(s, cb, 1, &buf);
     JS_FreeValue(s->ctx, buf);
     JS_FreeValue(s->ctx, cb);
     if (rc < 0) return NGHTTP2_ERR_CALLBACK_FAILURE;
@@ -286,7 +286,6 @@ static inline void h2_free_nva(nghttp2_nv* nva, size_t len) {
     free(nva);
 }
 
-extern _Thread_local JSClassID h2session_class_id;
 void h2_ns_init(JSContext* ctx, JSValue ns);
 
 #endif /* NGHTTP2_CIRCU_H */

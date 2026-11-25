@@ -77,12 +77,16 @@ checks this package, and uploads the TypeScript source tarball produced by
 
 ## HTTP/2
 
-HTTP/2 support is provided by the optional native extension under `ext-h2/`.
-The root build can statically embed it with:
+The root cno build embeds the nghttp2-backed module under `ext-h2/` by default.
+Install the nghttp2 development library before configuring. TLS servers offer
+HTTP/2 and HTTP/1.1 by default; cleartext servers use HTTP/1.1 unless explicitly
+configured for prior-knowledge h2c.
 
 ```sh
-cmake -B build -DCNO_EMBED_EXT_H2=ON
+cmake -B build
 ```
 
-When not embedded, HTTP/2-specific consumers must arrange for the extension to
-be available through the runtime extension loading path.
+To build without HTTP/2, set `-DCNO_EMBED_EXT_H2=OFF`. The native entry prefers
+the embedded module and also supports a dynamically loaded `ext:h2` module.
+Unavailable HTTP/2 is removed from TLS negotiation, and HTTP/2-only operations
+fail with an actionable error.

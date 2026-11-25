@@ -3,4 +3,5 @@ dist.js
 *.jsc
 .npmrc
 node_modules/
+/build/
 *.tgz

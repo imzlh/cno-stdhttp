@@ -7,8 +7,8 @@ Why `http/src/h2.ts` is shaped the way it is. The adapter drives an nghttp2
 
 The session is created without an `nghttp2_option`, so `no_auto_window_update`
 is never set: nghttp2 refills the flow-control window itself as soon as DATA
-arrives (`H2Connection.manualWindow` stops calling `consume()` after the first
-failure). Nothing slows an unread upload down. Two guards replace it:
+arrives; the adapter must not call `consume()`. Nothing slows an unread upload
+down. Two guards replace it:
 
 - `MAX_BUFFERED_BODY_BYTES` (16 MiB) of undelivered server-side body: discard
   the buffer, fail the stream (`ERR_HTTP2_STREAM_ERROR`) and RST_STREAM with

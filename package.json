@@ -6,7 +6,8 @@
     "main": "src/index.ts",
     "packageManager": "pnpm@10.17.1",
     "scripts": {
-        "type-check": "tsc --noEmit"
+        "type-check": "tsc --noEmit",
+        "test:native": "cmake -S tests -B build/native-tests -DCMAKE_BUILD_TYPE=Debug && cmake --build build/native-tests --target h2-native-runtime -j2 && ctest --test-dir build/native-tests --output-on-failure -R '^h2-native-runtime$'"
     },
     "files": [
         "src",
@@ -28,7 +29,10 @@
         "./h1-frame": "./src/h1-frame.ts",
         "./h2": "./src/h2.ts",
         "./h2-native": "./src/h2-native.ts",
-        "./ext-h2": "./ext-h2/http2.d.ts",
+        "./ext-h2": {
+            "types": "./ext-h2/http2.d.ts",
+            "default": "./ext-h2/http2.js"
+        },
         "./server": "./src/server.ts",
         "./debug": "./src/debug.ts",
         "./process": "./src/process.ts"
