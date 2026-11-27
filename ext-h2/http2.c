@@ -1941,7 +1941,7 @@ static JSValue make_constants(JSContext *ctx) {
     if (JS_IsException(o)) return o;
     // strip all NGHTTP2_ prefix
 #define C(x) do { \
-    if (JS_SetPropertyStr(ctx, o, #x + 8, JS_NewInt32(ctx, x)) < 0) { \
+    if (JS_SetPropertyStr(ctx, o, &(#x)[sizeof("NGHTTP2_") - 1], JS_NewInt32(ctx, x)) < 0) { \
         JS_FreeValue(ctx, o); \
         return JS_EXCEPTION; \
     } \
