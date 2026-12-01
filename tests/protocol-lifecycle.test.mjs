@@ -263,6 +263,48 @@ test('H1 chunked trailers are validated without changing client response headers
     }
 });
 
+test('H1 205 responses keep the next response separate on a reused connection', async t => {
+    const { HttpResponseParser } = loadProtocol('h1');
+    for (const headers of [[], [['Content-Length', '0']]]) {
+        const state = h1Connection(t, [
+            'GET /reset HTTP/1.1\r\nHost: local\r\n\r\n'
+            + 'GET /next HTTP/1.1\r\nHost: local\r\n\r\n',
+        ]);
+        assert.equal(await state.connection.handleRequest(async () => {
+            await state.connection.currentResponse.writeHead(205, 'Reset Content', headers);
+            await state.connection.currentResponse.endResponse('discarded');
+        }), true);
+        assert.equal(await state.connection.handleRequest(async () => {
+            await state.connection.currentResponse.endResponse('next');
+        }), true);
+        assert.equal(state.closes, 0);
+
+        const bytes = Buffer.from(state.output.join(''));
+        const resetResponse = new HttpResponseParser();
+        const nextResponse = new HttpResponseParser();
+        t.after(() => {
+            resetResponse.parser.native.close();
+            nextResponse.parser.native.close();
+        });
+        const result = resetResponse.feed(bytes);
+        assert.equal(resetResponse.isCompleted, true);
+        assert.equal(resetResponse.getStatusCode(), 205);
+        assert.deepEqual(resetResponse.getBodyChunks(), []);
+        assert.ok(resetResponse.getHeaders().some(([name, value]) => name === 'content-length' && value === '0'));
+        nextResponse.feed(bytes.subarray(result.bytesConsumed));
+        assert.equal(nextResponse.isCompleted, true);
+        assert.equal(nextResponse.getStatusCode(), 200);
+        assert.equal(Buffer.concat(nextResponse.getBodyChunks()).toString(), 'next');
+        assert.deepEqual(headers, headers.length ? [['Content-Length', '0']] : []);
+    }
+
+    const invalid = h1Connection(t, ['GET / HTTP/1.1\r\nHost: local\r\n\r\n']);
+    await assert.rejects(invalid.connection.handleRequest(async () => {
+        await invalid.connection.currentResponse.writeHead(205, 'Reset Content', [['content-length', '5']]);
+    }), /205 response requires Content-Length: 0/);
+    assert.equal(invalid.output.length, 0);
+});
+
 function h2Connection(write) {
     class Session {
         nextStreamId = 1;

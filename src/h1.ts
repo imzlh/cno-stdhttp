@@ -652,6 +652,12 @@ export class H1ServerResponse {
             this.contentLength = parseSingleContentLength(contentLengths[0]![1]);
             if (this.contentLength === null) throw new Error('invalid Content-Length');
         }
+        if (status === 205) {
+            if (this.contentLength !== null && this.contentLength !== 0) {
+                throw new Error('205 response requires Content-Length: 0');
+            }
+            if (contentLengths.length === 0) headers.push(['Content-Length', '0']);
+        }
         const transferEncoding = headerValue('transfer-encoding');
         if (transferEncoding && contentLengths.length > 0 && !isBodyForbiddenStatus) {
             throw new Error('Content-Length cannot be combined with Transfer-Encoding');
