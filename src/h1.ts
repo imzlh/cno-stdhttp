@@ -62,13 +62,6 @@ function parseSingleContentLength(value: string): number | null {
 }
 
 // Strict: a single finite non-negative integer, else -1.
-function parseContentLength(clHeader: string | undefined, reqHeaders: Array<[string, string]>): number {
-    if (clHeader === undefined) return -1;
-    const count = reqHeaders.filter(([n]) => n === 'content-length').length;
-    if (count > 1) return -1;
-    return parseSingleContentLength(clHeader) ?? -1;
-}
-
 /* ------------------------------------------------------------------ */
 /* HTTP/1.x Request Builder (low-level: strings + bytes, no URL/Headers) */
 /* ------------------------------------------------------------------ */
@@ -975,7 +968,10 @@ export class H1ServerConnection implements ProtocolConnection {
             const ver = `${this.parser.state.httpMajor}.${this.parser.state.httpMinor}`;
             this.requestHttpVersion = ver;
             this.keepAlive = wantsKeepAlive(ver, connH) && !this.forceClose;
-            const cl = this.reqHeaders.find(([n]) => n === 'content-length')?.[1];
+            const contentLengths = this.reqHeaders
+                .filter(([name]) => name === 'content-length')
+                .map(([, value]) => value);
+            const cl = contentLengths[0];
             const te = this.reqHeaders.find(([n]) => n === 'transfer-encoding')?.[1];
             if (te !== undefined && (!isChunkedEncoding(te) || cl !== undefined)) {
                 this.rejectHeaders(new Error('unsupported or ambiguous Transfer-Encoding'));
@@ -984,7 +980,7 @@ export class H1ServerConnection implements ProtocolConnection {
             if (isChunkedEncoding(te)) {
                 this.chunked = true; this.expectBody = true;
             } else if (cl) {
-                const len = parseContentLength(cl, this.reqHeaders);
+                const len = contentLengths.length > 1 ? -1 : parseSingleContentLength(cl) ?? -1;
                 if (len < 0) { this.rejectHeaders(new Error('invalid Content-Length')); return; }
                 this.contentLength = len; this.expectBody = len > 0;
             }
