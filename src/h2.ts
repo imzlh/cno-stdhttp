@@ -14,6 +14,7 @@ import {
     type RawHeaders,
     HttpVersion,
     ALPN,
+    MAX_BUFFERED_BODY_BYTES,
 } from './protocol';
 import { requireH2, type H2Session, type H2Header, type H2Settings, type H2Module } from './h2-native';
 
@@ -21,9 +22,6 @@ type Uint8Array = globalThis.Uint8Array<ArrayBufferLike>;
 
 const END_STREAM = 0x1;
 const EMPTY = new globalThis.Uint8Array(0);
-
-// nghttp2 refills flow-control windows by itself (no no_auto_window_update), so this cap + RST is the only upload bound.
-const MAX_BUFFERED_BODY_BYTES = 16 * 1024 * 1024;
 
 /** SETTINGS_MAX_HEADER_LIST_SIZE default, matching Node's http2 (64 KiB). */
 const DEFAULT_MAX_HEADER_LIST_SIZE = 65535;
@@ -128,6 +126,7 @@ export class H2Stream implements ProtocolStream {
             this.chunks.push(chunk);
             this.buffered += chunk.byteLength;
             // Server only: the client merges the whole response, so capping it would cap download size.
+            // nghttp2 refills flow-control windows by itself, so this cap + RST is the only upload bound.
             if (this.isServer && this.buffered > MAX_BUFFERED_BODY_BYTES) {
                 // The window refills itself, so killing the stream is the only way to stop the flood.
                 this.discardBuffer();

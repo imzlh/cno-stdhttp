@@ -6,7 +6,7 @@ import {
     type ProtocolStream, type RawRequest, type RawResponse,
     type ProtocolClientConfig, type ProtocolServerConfig,
     type ProtocolConnectionEvents,
-    HttpVersion, ALPN,
+    HttpVersion, ALPN, MAX_BUFFERED_BODY_BYTES,
 } from "./protocol";
 import { StreamingDecompressor } from "./zlib";
 import {
@@ -25,9 +25,7 @@ const error = import.meta.use("error");
 
 type Uint8Array = globalThis.Uint8Array<ArrayBuffer>;
 
-// Hard cap on undelivered request-body bytes; must match h2.ts so neither protocol is the easier flood.
-const MAX_BUFFERED_BODY_BYTES = 16 * 1024 * 1024;
-
+// Hard cap on undelivered request-body bytes; shared with h2.ts so neither protocol is the easier flood.
 // Reading pauses above this and resumes at BODY_RESUME_MARK; not reading closes the TCP window.
 const BODY_HIGH_WATER_MARK = 1024 * 1024;
 const BODY_RESUME_MARK = 256 * 1024;

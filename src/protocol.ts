@@ -21,6 +21,9 @@ export const ALPN = {
     HTTP3:  'h3',
 } as const;
 
+/** Hard cap on buffered request-body bytes shared by HTTP/1.x and HTTP/2. */
+export const MAX_BUFFERED_BODY_BYTES = 16 * 1024 * 1024;
+
 export type AlpnProtocol = typeof ALPN[keyof typeof ALPN];
 
 /** Headers as raw [name, value] pairs (low-level, no WebAPI Headers) */
