@@ -74,5 +74,5 @@ is what an attacker grows when sending no headers at all.
 - llhttp does not emit `onHeadersComplete` for the trailer block, so the last
   trailer pair has no following field callback to flush it;
   `onMessageComplete` commits it explicitly.
-- Trailer fields go to `trailers`, never to `reqHeaders`, or a trailer could
-  forge a request header.
+- Trailer fields are validated and discarded, never added to `reqHeaders`, so
+  they cannot forge a request header.

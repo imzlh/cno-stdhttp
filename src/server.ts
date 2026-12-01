@@ -5,7 +5,7 @@ import { h1, H1ServerConnection } from "./h1";
 import { h2, H2Connection, type H2Stream } from "./h2";
 import { h2Available } from "./h2-native";
 import {
-    type ProtocolConnection, type ProtocolServerConfig, type ProtocolClientConfig,
+    type ProtocolConnection, type ProtocolServerConfig, type ProtocolModule,
     HttpVersion, ALPN, defaultAlpnProtocols,
     type StreamPoll
 } from "./protocol";
@@ -80,21 +80,11 @@ export interface UpgradedConnection extends ISocket {
     isClosed(): boolean;
 }
 
-interface IProtocol {
-    client: {
-        connect(socket: TcpSocket, config: ProtocolClientConfig): Promise<ProtocolConnection>;
-    };
-    server: {
-        accept(socket: TcpSocket, config: ProtocolServerConfig): Promise<ProtocolConnection>;
-        negotiate(alpn?: string): HttpVersion | null;
-    };
-}
-
 /* ------------------------------------------------------------------ */
 /* Protocol registry NOTE: add H3 here when ready */
 /* ------------------------------------------------------------------ */
 
-function protocolModule(version: HttpVersion): IProtocol | undefined {
+function protocolModule(version: HttpVersion): ProtocolModule | undefined {
     if (version === HttpVersion.HTTP11 || version === HttpVersion.HTTP10) return h1;
     if (version === HttpVersion.HTTP2 && h2Available()) return h2;
     return undefined;
@@ -126,7 +116,6 @@ export class Server {
     private listening = false;
     private draining = false;
     private drainResolve: (() => void) | null = null;
-    private _drainResolved = false;
     private drainPromise: Promise<void> | null = null;
 
     private hasGracefulConnections(): boolean {
@@ -149,11 +138,10 @@ export class Server {
     }
 
     private _completeDrain(): void {
-        if (!this._drainResolved && this.drainResolve
-            && this.inflight.size === 0 && !this.hasGracefulConnections()) {
-            this._drainResolved = true;
-            this.drainResolve();
-        }
+        const resolveDrain = this.drainResolve;
+        if (!resolveDrain || this.inflight.size !== 0 || this.hasGracefulConnections()) return;
+        this.drainResolve = null;
+        resolveDrain();
     }
 
     /**
@@ -640,7 +628,7 @@ export class Server {
 
     private toHttpResponse(conn: H1ServerConnection): HttpResponse {
         const output = conn.currentResponse;
-        const response = {
+        return {
             status: 200, statusText: 'OK', headers: [] as Array<[string, string]>,
             writeHead: async (status: number, statusText?: string, headers?: Array<[string, string]>) => {
                 await output.writeHead(status, statusText ?? 'OK', headers ?? []);
@@ -677,7 +665,6 @@ export class Server {
             onTerminalClose: (listener: () => void) => conn.onTerminalClose(listener),
             close: () => output.close(),
         };
-        return response;
     }
 
 

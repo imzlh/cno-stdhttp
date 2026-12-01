@@ -56,16 +56,19 @@ function validateHeader(name: string, value: string): void {
     }
 }
 
+function parseSingleContentLength(value: string): number | null {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const length = Number(trimmed);
+    return Number.isSafeInteger(length) ? length : null;
+}
+
 // Strict: a single finite non-negative integer, else -1.
 function parseContentLength(clHeader: string | undefined, reqHeaders: Array<[string, string]>): number {
     if (clHeader === undefined) return -1;
     const count = reqHeaders.filter(([n]) => n === 'content-length').length;
     if (count > 1) return -1;
-    const v = clHeader.trim();
-    if (!/^\d+$/.test(v)) return -1;
-    const n = Number(v);
-    if (!Number.isSafeInteger(n)) return -1;
-    return n;
+    return parseSingleContentLength(clHeader) ?? -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -160,11 +163,8 @@ function prepareH1Request(req: RawRequest): PreparedH1Request {
     if (contentLengths.length > 1) throw new Error('invalid Content-Length');
     let contentLength: number | null = null;
     if (contentLengths.length === 1) {
-        const value = contentLengths[0]!.trim();
-        if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
-            throw new Error('invalid Content-Length');
-        }
-        contentLength = Number(value);
+        contentLength = parseSingleContentLength(contentLengths[0]!);
+        if (contentLength === null) throw new Error('invalid Content-Length');
     }
 
     const transferEncodings = values('transfer-encoding');
@@ -446,7 +446,6 @@ class H1Stream implements ProtocolStream {
     private serverRequest: Promise<RawRequest> | null;
     private clientRequest: H1ClientRequest | null = null;
     private clientHeadStarted = false;
-    private clientFinished = false;
     constructor(conn: H1ServerConnection | H1ClientConnection, isServer: boolean) {
         this.conn = conn;
         this.serverResponse = isServer ? (conn as H1ServerConnection).currentResponse : null;
@@ -458,7 +457,7 @@ class H1Stream implements ProtocolStream {
             const res = data as RawResponse;
             await this.serverResponse.writeHead(res.status, res.statusText, res.headers);
         } else {
-            if (this.clientHeadStarted || this.clientFinished) {
+            if (this.clientHeadStarted) {
                 throw new Error('request headers already sent');
             }
             this.clientHeadStarted = true;
@@ -484,7 +483,6 @@ class H1Stream implements ProtocolStream {
         if (!this.clientRequest) throw new Error('request headers have not been sent');
         const response = await this.clientRequest.readResponse();
         this.clientRequest = null;
-        this.clientFinished = true;
         return response;
     }
     abort(code?: number): void { this.close(); }
@@ -667,11 +665,8 @@ export class H1ServerResponse {
         const contentLengths = headers.filter(([name]) => name.toLowerCase() === 'content-length');
         if (contentLengths.length > 1) throw new Error('invalid Content-Length');
         if (contentLengths.length === 1) {
-            const value = contentLengths[0]![1].trim();
-            if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
-                throw new Error('invalid Content-Length');
-            }
-            this.contentLength = Number(value);
+            this.contentLength = parseSingleContentLength(contentLengths[0]![1]);
+            if (this.contentLength === null) throw new Error('invalid Content-Length');
         }
         const transferEncoding = headerValue('transfer-encoding');
         if (transferEncoding && contentLengths.length > 0 && !isBodyForbiddenStatus) {
@@ -810,11 +805,9 @@ export class H1ServerConnection implements ProtocolConnection {
     private requestError: Error | null = null;
     /** Status to answer a rejected header block with (431 for an oversized head). */
     private requestErrorStatus = 400;
-    /** Chunked trailer fields; kept out of reqHeaders so they cannot forge request headers. */
-    private trailers: Array<[string, string]> = [];
     /** Server loop said this is the last request — response must announce Connection: close. */
     private forceClose = false;
-    private requestCount = 0; private keepAlive = true; private requestHttpVersion = '1.1';
+    private keepAlive = true; private requestHttpVersion = '1.1';
     private _closed = false;
     private _upgraded = false;
     /** Subscribers notified exactly once when the H1 transport reaches terminal close. */
@@ -1038,8 +1031,7 @@ export class H1ServerConnection implements ProtocolConnection {
         const value = this.headerValue;
         validateHeader(name, value);
         // After the header block these are trailers; keep them out of reqHeaders so they cannot forge request headers.
-        if (this.headersOk) this.trailers.push([name, value]);
-        else this.reqHeaders.push([name, value]);
+        if (!this.headersOk) this.reqHeaders.push([name, value]);
         this.headerField = '';
         this.headerValue = null;
     }
@@ -1066,7 +1058,7 @@ export class H1ServerConnection implements ProtocolConnection {
         this.method = ''; this.url = ''; this.reqHeaders = []; this.headerField = ''; this.headerValue = null; this.headersOk = false;
         this.expectBody = false; this.contentLength = 0; this.chunked = false; this.bodyRead = 0;
         this.requestHttpVersion = '1.1';
-        this.requestError = null; this.requestErrorStatus = 400; this.trailers = [];
+        this.requestError = null; this.requestErrorStatus = 400;
         this.headerBytes = 0;
         this.transportError = null;
         const body = this.requestBody = new H1RequestBody();
@@ -1189,7 +1181,7 @@ export class H1ServerConnection implements ProtocolConnection {
 
         if (!body.ended) body.finish();
         this.requestBody = null;
-        this.parser.reset(http.REQUEST); this.requestCount++;
+        this.parser.reset(http.REQUEST);
         onBodyComplete?.();
         const terminal = Promise.withResolvers<void>();
         const removeClose = this.onTerminalClose(() => terminal.resolve());
@@ -1266,25 +1258,8 @@ class H1ClientConnection implements ProtocolConnection {
     /** HTTP/1.x request/response exchanges are serialized on one connection. */
     private requestQueue: Promise<void> = Promise.resolve();
     private activeRequest: H1ClientRequest | null = null;
-    private events: ProtocolConnectionEvents = { onstream: null, onError: null, onClose: null, onGoaway: null, onSettings: null };
 
     constructor(socket: TcpSocket, secure: boolean) { this.socket = socket; this.secure = secure; }
-
-    async sendRequest(req: HttpRequestBuilder): Promise<RawResponse> {
-        return this.enqueue(() => this.sendRequestLocked(req));
-    }
-    private async sendRequestLocked(req: HttpRequestBuilder): Promise<RawResponse> {
-        await this.socket.write(req.build());
-        this.parser = new HttpResponseParser();
-        return this.driveParser(this.parser);
-    }
-
-    private enqueue<T>(operation: () => Promise<T>): Promise<T> {
-        const run = this.requestQueue.then(operation);
-        // Keeps the queue usable after a failure; the caller still gets the rejection.
-        this.requestQueue = run.then(() => undefined, () => undefined);
-        return run;
-    }
 
     private async reserveRequest(): Promise<() => void> {
         const previous = this.requestQueue;
@@ -1340,7 +1315,7 @@ class H1ClientConnection implements ProtocolConnection {
     wantWrite(): boolean { return false; }
     flush(): Uint8Array | null { return null; }
     createStream(): ProtocolStream { return new H1Stream(this, false); }
-    on(events: Partial<ProtocolConnectionEvents>): void { Object.assign(this.events, events); }
+    on(_events: Partial<ProtocolConnectionEvents>): void { }
     goaway(): void { this.close(); }
     close(): void {
         this.socket.close();
@@ -1356,9 +1331,6 @@ class H1ClientConnection implements ProtocolConnection {
 
     /** EOF before completion is an error: a partial body must not look like a successful short response (Node: ECONNRESET). */
     private async driveParser(parser: HttpResponseParser): Promise<RawResponse> {
-        let status = 0; const headers: Array<[string, string]> = []; const chunks: Uint8Array[] = [];
-        parser.onHeadersComplete = (code, hdrs) => { status = code; headers.push(...hdrs); };
-        parser.onData = (chunk) => chunks.push(chunk);
         while (!parser.isCompleted) {
             let d = this.pendingInput;
             this.pendingInput = null;
@@ -1376,9 +1348,14 @@ class H1ClientConnection implements ProtocolConnection {
                 }
             }
         }
-        return { status, statusText: strstatus(status), headers, body: mergeChunks(chunks) };
+        const status = parser.getStatusCode();
+        return {
+            status,
+            statusText: strstatus(status),
+            headers: parser.getHeaders(),
+            body: mergeChunks(parser.getBodyChunks()),
+        };
     }
-    async writeRequest(data: Uint8Array): Promise<void> { await this.socket.write(data); }
 }
 
 /* ------------------------------------------------------------------ */

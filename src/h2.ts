@@ -34,12 +34,6 @@ function ownedBytes(bytes: Uint8Array): globalThis.Uint8Array<ArrayBuffer> {
     return out;
 }
 
-function headerMap(headers: H2Header[]): Map<string, string> {
-    const m = new Map<string, string>();
-    for (const [n, v] of headers) m.set(n.toLowerCase(), v);
-    return m;
-}
-
 function pick(headers: H2Header[], name: string): string | undefined {
     const lower = name.toLowerCase();
     for (const [n, v] of headers) {
