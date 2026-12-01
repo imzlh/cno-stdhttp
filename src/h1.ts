@@ -299,7 +299,6 @@ export class HttpResponseParser {
     private completed: boolean = false;
     private headersComplete: boolean = false;
     private interimResponse: boolean = false;
-    private interimOnly = false;
     private decompressor: StreamingDecompressor | null = null;
 
     public onHeadersComplete?: (statusCode: number, headers: Array<[string, string]>) => void;
@@ -331,13 +330,7 @@ export class HttpResponseParser {
         this.parser.onHeadersComplete = () => {
             this.commitHeader();
             const { status: nextStatus, httpMajor, httpMinor } = this.parser.state;
-            if (this.interimResponse && nextStatus >= 200) {
-                this.statusText = '';
-                this.headers = [];
-                this.currentHeaderField = ''; this.currentHeaderValue = null;
-            }
             this.statusCode = nextStatus; this.headersComplete = true;
-            this.interimOnly = false;
             if (!this.statusText) this.statusText = strstatus(this.statusCode);
             this.interimResponse = this.statusCode >= 100 && this.statusCode < 200 && this.statusCode !== 101;
             this.httpVersion = `${httpMajor}.${httpMinor}`;
@@ -356,9 +349,9 @@ export class HttpResponseParser {
         this.parser.onMessageComplete = () => {
             if (this.interimResponse) {
                 this.resetMessage();
-                this.interimOnly = true;
                 return;
             }
+            this.commitHeader();
             // Trailer validation turns compressed truncation into an error.
             try {
                 const tail = this.decompressor?.finish() ?? new Uint8Array(0);
@@ -382,7 +375,7 @@ export class HttpResponseParser {
         const name = this.currentHeaderField.toLowerCase();
         const value = this.currentHeaderValue;
         validateHeader(name, value);
-        this.headers.push([name, value]);
+        if (!this.headersComplete) this.headers.push([name, value]);
         this.currentHeaderField = '';
         this.currentHeaderValue = null;
     }
@@ -393,14 +386,6 @@ export class HttpResponseParser {
             if (result.errno !== 0) {
                 if (result.name === 'HPE_PAUSED' || result.name === 'HPE_PAUSED_UPGRADE') return result;
                 const e = new Error(`HTTP parse error: ${result.reason}`); if (this.onError) this.onError(e); else throw e;
-            }
-            // Reset only when an informational response occupied this buffer alone.
-            if (this.interimOnly && !this.headersComplete) {
-                this.parser.reset(http.RESPONSE);
-                this.setupCallbacks();
-                this.resetMessage();
-                this.completed = false;
-                this.interimOnly = false;
             }
             return result;
         } catch (err) { if (this.onError) this.onError(err as Error); else throw err; }
@@ -430,7 +415,6 @@ export class HttpResponseParser {
         this.resetMessage();
         this.httpVersion = '1.1'; this.bodyChunks = [];
         this.completed = false;
-        this.interimOnly = false;
         this.onComplete = this.onData = this.onError = this.onHeadersComplete = undefined;
     }
 }

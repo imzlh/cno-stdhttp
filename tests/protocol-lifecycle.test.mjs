@@ -12,9 +12,10 @@ const engine = {
 };
 
 class Parser {
-    state = { method: 0, httpMajor: 1, httpMinor: 1, upgrade: false };
+    state = { method: 0, httpMajor: 1, httpMinor: 1, status: 0, upgrade: false };
 
-    constructor() {
+    constructor(type) {
+        this.type = type;
         this.reset();
     }
 
@@ -22,11 +23,23 @@ class Parser {
         this.native?.close();
         this.paused = false;
         this.native = new common.HTTPParser();
-        this.native.initialize(common.HTTPParser.REQUEST, {});
-        this.native[common.HTTPParser.kOnHeadersComplete] = (major, minor, headers, method, url, _status, _reason, upgrade) => {
-            Object.assign(this.state, { method, httpMajor: major, httpMinor: minor, upgrade });
-            const target = Buffer.from(url);
-            this.onUrl?.(target, 0, target.length);
+        this.native.initialize(this.type === common.HTTPParser.RESPONSE ? common.HTTPParser.RESPONSE : common.HTTPParser.REQUEST, {});
+        this.native[common.HTTPParser.kOnHeadersComplete] = (major, minor, headers, method, url, status, reason, upgrade) => {
+            Object.assign(this.state, {
+                method,
+                httpMajor: major,
+                httpMinor: minor,
+                status: status ?? 0,
+                upgrade,
+            });
+            if (url !== undefined) {
+                const target = Buffer.from(url);
+                this.onUrl?.(target, 0, target.length);
+            }
+            if (reason) {
+                const statusText = Buffer.from(reason);
+                this.onStatus?.(statusText, 0, statusText.length);
+            }
             for (let index = 0; index < headers.length; index += 2) {
                 const name = Buffer.from(headers[index]);
                 const value = Buffer.from(headers[index + 1]);
@@ -34,6 +47,14 @@ class Parser {
                 this.onHeaderValue?.(value, 0, value.length);
             }
             this.onHeadersComplete?.();
+        };
+        this.native[common.HTTPParser.kOnHeaders] = headers => {
+            for (let index = 0; index < headers.length; index += 2) {
+                const name = Buffer.from(headers[index]);
+                const value = Buffer.from(headers[index + 1]);
+                this.onHeaderField?.(name, 0, name.length);
+                this.onHeaderValue?.(value, 0, value.length);
+            }
         };
         this.native[common.HTTPParser.kOnBody] = bytes => this.onBody?.(bytes, 0, bytes.length);
         this.native[common.HTTPParser.kOnMessageComplete] = () => this.onMessageComplete?.();
@@ -63,7 +84,11 @@ function loadProtocol(name, h2) {
     } };
     const native = module => {
         if (module === 'engine') return engine;
-        if (module === 'http') return { Parser, REQUEST: 0 };
+        if (module === 'http') return {
+            Parser,
+            REQUEST: 0,
+            RESPONSE: common.HTTPParser.RESPONSE,
+        };
         if (module === 'error') return { errno: { EOF: 'EOF' }, Error: code => Object.assign(new Error(code), { code }) };
         throw new Error(`unexpected native module: ${module}`);
     };
@@ -165,6 +190,77 @@ test('H1 response failure terminates a pending upload read', async t => {
     assert.equal(outcome, fault, 'handler rejection must stop the upload instead of awaiting the peer');
     assert.equal(state.closes, 1);
     await handled;
+});
+
+test('H1 response parser keeps split final heads after informational responses', () => {
+    const { HttpResponseParser } = loadProtocol('h1');
+    const finalHead = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Final: yes\r\n\r\n';
+    for (const interimStatus of [100, 103]) {
+        const interim = `HTTP/1.1 ${interimStatus} ${interimStatus === 100 ? 'Continue' : 'Early Hints'}\r\nX-Info: ignored\r\n\r\n`;
+        for (let split = 1; split < finalHead.length; split++) {
+            const parser = new HttpResponseParser();
+            const statuses = [];
+            parser.onHeadersComplete = status => statuses.push(status);
+            parser.feed(Buffer.from(interim + finalHead.slice(0, split)));
+            parser.feed(Buffer.from(finalHead.slice(split) + 'ok'));
+
+            assert.equal(parser.isCompleted, true, `${interimStatus} final-head split ${split}`);
+            assert.deepEqual(statuses, [200], `${interimStatus} final-head split ${split}`);
+            assert.deepEqual(parser.getHeaders(), [
+                ['content-length', '2'],
+                ['x-final', 'yes'],
+            ], `${interimStatus} final-head split ${split}`);
+            assert.equal(Buffer.concat(parser.getBodyChunks()).toString(), 'ok');
+        }
+    }
+});
+
+test('H1 chunked trailers are validated without changing client response headers', async () => {
+    const { HttpResponseParser, h1 } = loadProtocol('h1');
+    const responseBytes = Buffer.from(
+        'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n'
+        + 'X-Meta: first\r\nX-Meta: second\r\n\r\n'
+        + '2\r\nok\r\n0\r\nX-Meta: trailer-one\r\n'
+        + 'X-Meta: trailer-two\r\nX-Tail: final\r\n\r\n',
+    );
+    const expectedHeaders = [
+        ['transfer-encoding', 'chunked'],
+        ['x-meta', 'first'],
+        ['x-meta', 'second'],
+    ];
+    const parser = new HttpResponseParser();
+    parser.feed(responseBytes);
+    assert.equal(parser.isCompleted, true);
+    assert.deepEqual(parser.getHeaders(), expectedHeaders);
+
+    let responseRead = false;
+    const socket = {
+        write: async () => {},
+        read: async () => {
+            if (responseRead) return null;
+            responseRead = true;
+            return responseBytes;
+        },
+        close() {},
+    };
+    const connection = await h1.client.connect(socket, {
+        hostname: 'audit.test',
+        port: 80,
+        secure: false,
+    });
+    try {
+        const response = await h1.client.request(connection, {
+            method: 'GET',
+            url: '/',
+            httpVersion: '1.1',
+            headers: [['host', 'audit.test']],
+            body: null,
+        });
+        assert.deepEqual(response.headers, expectedHeaders);
+        assert.equal(Buffer.from(response.body).toString(), 'ok');
+    } finally {
+        connection.close();
+    }
 });
 
 function h2Connection(write) {
