@@ -22,6 +22,7 @@ import { assert } from "../utils/assert";
 const http = import.meta.use("http");
 const engine = import.meta.use("engine");
 const error = import.meta.use("error");
+const algorithm = import.meta.use("algorithm");
 
 type Uint8Array = globalThis.Uint8Array<ArrayBuffer>;
 
@@ -1373,10 +1374,7 @@ function mergeChunks(chunks: Uint8Array[]): Uint8Array {
     if (chunks.length === 0) return new Uint8Array(0);
     const first = chunks[0];
     if (chunks.length === 1 && first !== undefined) return first;
-    const total = chunks.reduce((s, c) => s + c.length, 0);
-    const merged = new Uint8Array(total); let off = 0;
-    for (const c of chunks) { merged.set(c, off); off += c.length; }
-    return merged;
+    return algorithm.bytesConcat(chunks) as Uint8Array;
 }
 
 const HTTP_METHODS = ["DELETE", "GET", "HEAD", "POST", "PUT", "CONNECT", "OPTIONS", "TRACE", "COPY", "LOCK", "MKCOL", "MOVE", "PROPFIND", "PROPPATCH", "SEARCH", "UNLOCK", "BIND", "REBIND", "UNBIND", "ACL", "REPORT", "MKACTIVITY", "CHECKOUT", "MERGE", "MSEARCH", "NOTIFY", "SUBSCRIBE", "UNSUBSCRIBE", "PATCH", "PURGE", "MKCALENDAR", "LINK", "UNLINK"] as const;

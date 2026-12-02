@@ -10,6 +10,18 @@ const engine = {
     encodeString: text => new TextEncoder().encode(text),
     decodeString: bytes => new TextDecoder().decode(bytes),
 };
+const algorithm = {
+    bytesConcat(chunks) {
+        const length = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) {
+            bytes.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+        return bytes;
+    },
+};
 
 class Parser {
     state = { method: 0, httpMajor: 1, httpMinor: 1, status: 0, upgrade: false };
@@ -84,6 +96,7 @@ function loadProtocol(name, h2) {
     } };
     const native = module => {
         if (module === 'engine') return engine;
+        if (module === 'algorithm') return algorithm;
         if (module === 'http') return {
             Parser,
             REQUEST: 0,

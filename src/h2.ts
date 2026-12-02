@@ -20,6 +20,8 @@ import { requireH2, type H2Session, type H2Header, type H2Settings, type H2Modul
 
 type Uint8Array = globalThis.Uint8Array<ArrayBufferLike>;
 
+const algorithm = import.meta.use('algorithm');
+
 const END_STREAM = 0x1;
 const EMPTY = new globalThis.Uint8Array(0);
 
@@ -52,15 +54,7 @@ function toRawHeaders(headers: H2Header[]): RawHeaders {
 function mergeChunks(chunks: Uint8Array[]): Uint8Array | null {
     if (chunks.length === 0) return null;
     if (chunks.length === 1) return chunks[0]!;
-    let n = 0;
-    for (const c of chunks) n += c.byteLength;
-    const out = new Uint8Array(n);
-    let off = 0;
-    for (const c of chunks) {
-        out.set(c, off);
-        off += c.byteLength;
-    }
-    return out;
+    return algorithm.bytesConcat(chunks);
 }
 
 function isRawRequest(data: RawRequest | RawResponse): data is RawRequest {
