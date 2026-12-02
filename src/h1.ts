@@ -625,8 +625,6 @@ export class H1ServerResponse {
         }
         const headerValue = (name: string): string | undefined =>
             headers.find(([field]) => field.toLowerCase() === name)?.[1];
-        const hasHeader = (name: string): boolean =>
-            headers.some(([field]) => field.toLowerCase() === name);
         const isBodyForbiddenStatus = (status >= 100 && status < 200)
             || status === 204 || status === 205 || status === 304;
         this.bodyless = isBodyForbiddenStatus || this.method === 'HEAD';
@@ -657,23 +655,23 @@ export class H1ServerResponse {
         if (isChunkedEncoding(transferEncoding)) this.chunkedEncoding = true;
         if (connectionTokens(headerValue('connection')).includes('close')) this.keepAlive = false;
         const needsFraming = !isBodyForbiddenStatus && this.method !== 'HEAD'
-            && !this.chunkedEncoding && !hasHeader('content-length');
-        const isUpgradeResponse = status === 101 && hasHeader('upgrade');
+            && !this.chunkedEncoding && headerValue('content-length') === undefined;
+        const isUpgradeResponse = status === 101 && headerValue('upgrade') !== undefined;
         if (needsFraming) {
-            if (this.httpVersion === '1.0' || hasHeader('transfer-encoding')) this.keepAlive = false;
+            if (this.httpVersion === '1.0' || headerValue('transfer-encoding') !== undefined) this.keepAlive = false;
             else this.chunkedEncoding = true;
         }
         this.framed = !needsFraming || this.chunkedEncoding;
         if (this.bodyless) this.contentLength = null;
         let outHeaders = headers.slice();
         if (needsFraming && this.chunkedEncoding) outHeaders.push(['transfer-encoding', 'chunked']);
-        if (!hasHeader('connection')) {
+        if (headerValue('connection') === undefined) {
             outHeaders.push(['Connection', this.keepAlive ? 'keep-alive' : 'close']);
         } else if (!this.keepAlive && !isUpgradeResponse) {
             outHeaders = outHeaders.filter(([name]) => name.toLowerCase() !== 'connection');
             outHeaders.push(['Connection', 'close']);
         }
-        if (this.keepAlive && !hasHeader('keep-alive') && this.keepAliveTimeoutMs > 0) {
+        if (this.keepAlive && headerValue('keep-alive') === undefined && this.keepAliveTimeoutMs > 0) {
             const seconds = Math.max(1, Math.floor(this.keepAliveTimeoutMs / 1000));
             outHeaders.push(['Keep-Alive', `timeout=${seconds}`]);
         }

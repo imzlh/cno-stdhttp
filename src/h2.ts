@@ -444,9 +444,7 @@ export class H2Stream implements ProtocolStream {
     }
 
     async writeData(data: Uint8Array): Promise<void> {
-        if (this.closed || this.outputEnded) throw new Error('HTTP/2 stream already ended');
-        if (!this.finalHeadSent) throw new Error('HTTP/2 final headers must be sent before DATA');
-        this.conn.session.write(this.id, data, false);
+        this.sendData(data);
     }
 
     async end(data?: Uint8Array): Promise<void> {
