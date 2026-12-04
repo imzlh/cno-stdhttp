@@ -11,6 +11,7 @@ import {
 } from "./protocol";
 import { assert } from "../utils/assert";
 import { dbg } from "./debug";
+import { dnsCache } from "./dns-cache";
 
 const console = import.meta.use('console');
 const engine = import.meta.use('engine');
@@ -200,9 +201,11 @@ export class Server {
             this.listener = new streams.Pipe();
             this.listener.bind(this.config.path);
         } else {
-            const family = this.config.hostname.includes(':') ? os.AF_INET6 : os.AF_INET;
+            const address = dnsCache.resolveSync(this.config.hostname)[0];
+            assert(address, `No address found for ${this.config.hostname}`);
+            const family = address.family === 6 ? os.AF_INET6 : os.AF_INET;
             this.listener = new streams.TCP(family);
-            this.listener.bind({ ip: this.config.hostname, port: this.config.port });
+            this.listener.bind({ ip: address.ip, port: this.config.port });
         }
         this.listener.listen(511);
         // Update config with the actual bound port (OS-assigned when port was 0)
