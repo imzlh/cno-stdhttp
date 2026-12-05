@@ -291,6 +291,7 @@ export class Server {
         else {
             // Handshakes have no requests to drain and may never finish.
             for (const socket of this.pendingConnections) socket.close();
+            this.pendingConnections.clear();
             for (const conn of this.connections) this.applyDrainPolicy(conn);
         }
         this._completeDrain();
@@ -300,6 +301,11 @@ export class Server {
     /** Stop accepting new connections and let active requests finish. */
     closeGracefully(): Promise<void> {
         return this.beginDrain(false);
+    }
+
+    /** Connections still blocking graceful close, excluding upgraded sockets. */
+    get hasConnections(): boolean {
+        return this.pendingConnections.size > 0 || this.hasGracefulConnections();
     }
 
     /** Force-close all connections immediately. */
