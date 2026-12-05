@@ -303,6 +303,14 @@ export class Server {
         return this.beginDrain(false);
     }
 
+    /** Close HTTP connections without stopping the listener or upgraded sockets. */
+    closeAllConnections(): void {
+        for (const socket of this.pendingConnections) socket.close();
+        for (const conn of this.connections) {
+            if (!(conn instanceof H1ServerConnection && conn.isUpgraded)) conn.close();
+        }
+    }
+
     /** Connections still blocking graceful close, excluding upgraded sockets. */
     get hasConnections(): boolean {
         return this.pendingConnections.size > 0 || this.hasGracefulConnections();
