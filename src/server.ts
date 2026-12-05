@@ -188,31 +188,42 @@ export class Server {
                 + `ALPN/negotiation; serving [${servable.join(', ')}]. HTTP/2 requires `
                 + `-DCNO_EMBED_EXT_H2=ON or a loadable ext:h2.`);
         }
+        let sslContext: CModuleSSL.Context | null = null;
         if (this.config.cert && this.config.key) {
             const alpn = defaultAlpnProtocols(servable);
-            this.sslContext = new ssl.Context({
+            sslContext = new ssl.Context({
                 mode: "server",
                 cert: this.config.cert,
                 key: this.config.key,
                 alpn: alpn.length > 0 ? alpn : undefined,
             });
         }
-        if (this.config.path) {
-            this.listener = new streams.Pipe();
-            this.listener.bind(this.config.path);
-        } else {
-            const address = dnsCache.resolveSync(this.config.hostname)[0];
-            assert(address, `No address found for ${this.config.hostname}`);
-            const family = address.family === 6 ? os.AF_INET6 : os.AF_INET;
-            this.listener = new streams.TCP(family);
-            this.listener.bind({ ip: address.ip, port: this.config.port });
+        let listener: CModuleStreams.TCP | CModuleStreams.Pipe | null = null;
+        try {
+            if (this.config.path) {
+                const pipe = new streams.Pipe();
+                listener = pipe;
+                pipe.bind(this.config.path);
+            } else {
+                const address = dnsCache.resolveSync(this.config.hostname)[0];
+                assert(address, `No address found for ${this.config.hostname}`);
+                const family = address.family === 6 ? os.AF_INET6 : os.AF_INET;
+                const tcp = new streams.TCP(family);
+                listener = tcp;
+                tcp.bind({ ip: address.ip, port: this.config.port });
+            }
+            listener.listen(511);
+            // Update config with the actual bound port (OS-assigned when port was 0)
+            if (!this.config.path) {
+                const sn = (listener as CModuleStreams.TCP).sockname;
+                if (sn) this.config.port = sn.port;
+            }
+        } catch (error) {
+            try { listener?.close(); } catch {}
+            throw error;
         }
-        this.listener.listen(511);
-        // Update config with the actual bound port (OS-assigned when port was 0)
-        if (!this.config.path) {
-            const sn = (this.listener as CModuleStreams.TCP).sockname;
-            if (sn) this.config.port = sn.port;
-        }
+        this.listener = listener;
+        this.sslContext = sslContext;
         this.listening = true;
     }
 
