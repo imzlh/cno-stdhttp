@@ -721,6 +721,8 @@ export class H2Connection implements ProtocolConnection {
         }
     }
 
+    isClosed(): boolean { return this._closed; }
+
     close(): void {
         if (this._closed) return;
         if (!this.draining) {

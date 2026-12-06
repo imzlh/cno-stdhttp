@@ -118,6 +118,20 @@ export class Server {
     private draining = false;
     private drainResolve: (() => void) | null = null;
     private drainPromise: Promise<void> | null = null;
+    private connectionWaiters = new Set<() => void>();
+
+    private completeConnections(): void {
+        if (this.connectionCount !== 0) return;
+        const waiters = [...this.connectionWaiters];
+        this.connectionWaiters.clear();
+        for (const resolve of waiters) resolve();
+    }
+
+    private releaseConnection(conn: ProtocolConnection): void {
+        this.connections.delete(conn);
+        this.completeConnections();
+        if (this.draining) this._completeDrain();
+    }
 
     private hasGracefulConnections(): boolean {
         // Upgraded sockets remain force-closeable but do not block graceful close.
@@ -135,7 +149,10 @@ export class Server {
 
     private closeConnections(): void {
         for (const conn of this.connections) conn.close();
+        for (const socket of this.pendingConnections) socket.close();
         for (const socket of this.inflight.values()) socket.close();
+        this.pendingConnections.clear();
+        this.completeConnections();
     }
 
     private _completeDrain(): void {
@@ -263,6 +280,7 @@ export class Server {
             void done.then(() => {
                 this.inflight.delete(done);
                 this.pendingConnections.delete(tcpSocket);
+                this.completeConnections();
                 if (this.draining && this.inflight.size === 0) this._completeDrain();
             });
         };
@@ -294,6 +312,7 @@ export class Server {
             this.pendingConnections.clear();
             for (const conn of this.connections) this.applyDrainPolicy(conn);
         }
+        this.completeConnections();
         this._completeDrain();
         return this.drainPromise;
     }
@@ -306,9 +325,23 @@ export class Server {
     /** Close HTTP connections without stopping the listener or upgraded sockets. */
     closeAllConnections(): void {
         for (const socket of this.pendingConnections) socket.close();
+        this.pendingConnections.clear();
         for (const conn of this.connections) {
             if (!(conn instanceof H1ServerConnection && conn.isUpgraded)) conn.close();
         }
+        this.completeConnections();
+    }
+
+    get connectionCount(): number {
+        return this.pendingConnections.size + this.connections.size;
+    }
+
+    /** Wait for transports, including upgrades, independently of handler completion. */
+    whenConnectionsClosed(): Promise<void> {
+        return new Promise(resolve => {
+            this.connectionWaiters.add(resolve);
+            this.completeConnections();
+        });
     }
 
     /** Connections still blocking graceful close, excluding upgraded sockets. */
@@ -376,12 +409,14 @@ export class Server {
         const protoModule = protocolModule(version);
         if (!protoModule) throw new Error(`Unsupported HTTP protocol version: ${version}`);
         const protoConn = await protoModule.server.accept(socket, protoConfig);
-        this.pendingConnections.delete(socket);
-        if (!this.listening) {
+        const accepted = this.pendingConnections.delete(socket);
+        if (!accepted || !this.listening) {
             protoConn.close();
+            this.completeConnections();
             return;
         }
         this.connections.add(protoConn);
+        protoConn.on({ onClose: () => this.releaseConnection(protoConn) });
 
         // Every exit must release connection tracking so shutdown can drain.
         try {
@@ -400,10 +435,6 @@ export class Server {
 
             protoConn.on({
                 onError: (err: Error) => console.error(`Protocol error:`, err),
-                onClose: () => {
-                    this.connections.delete(protoConn);
-                    if (this.draining) this._completeDrain();
-                },
             });
             if (this.draining) this.applyDrainPolicy(protoConn);
 
@@ -414,7 +445,7 @@ export class Server {
         } finally {
             const upgraded = version !== HttpVersion.HTTP2
                 && (protoConn as H1ServerConnection).isUpgraded;
-            if (!upgraded) this.connections.delete(protoConn);
+            if (!upgraded) this.releaseConnection(protoConn);
             if (this.draining) this._completeDrain();
         }
     }
@@ -455,6 +486,7 @@ export class Server {
                 resolve();
             };
             const markConnectionDone = () => {
+                this.releaseConnection(conn);
                 connectionDone = true;
                 finish();
             };
@@ -487,6 +519,7 @@ export class Server {
                 });
                 handlers.add(handler);
             };
+            if (conn.isClosed()) markConnectionDone();
         });
     }
 
