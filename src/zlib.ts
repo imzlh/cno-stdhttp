@@ -88,13 +88,13 @@ function bombGuard(
 export class StreamingDecompressor {
     private _stream: CModuleZLib.Inflate | null;
     private _encoding: string;
-    private _deflateRawFallback = false;
-    private _produced = false;
+    private _rawFallbackAvailable: boolean;
     private _finished = false;
     private _total = 0;
     private _maxOutput: number;
     constructor(encoding: string, maxOutput = MAX_DECOMPRESS_BYTES) {
         this._encoding = encoding.toLowerCase().trim();
+        this._rawFallbackAvailable = this._encoding === 'deflate';
         this._maxOutput = maxOutput;
         if (this._encoding === 'gzip') this._stream = new zlib.Gunzip();
         else if (this._encoding === 'deflate') this._stream = new zlib.Inflate();
@@ -102,26 +102,21 @@ export class StreamingDecompressor {
     }
     decompress(chunk: Uint8Array): Uint8Array {
         if (!this._stream || chunk.length === 0) return chunk;
+        let out: Uint8Array;
         try {
-            const out = new Uint8Array(this._stream.inflate(chunk));
-            this._produced = true;
-            this._total += out.length;
-            if (this._total > this._maxOutput) throw new Error(`decompressed output exceeds ${this._maxOutput} bytes`);
-            return out;
+            out = new Uint8Array(this._stream.inflate(chunk));
         } catch (err) {
             // Raw-deflate retry is only sound on the first chunk: restarting mid-stream
             // would inflate against a fresh window and emit garbage.
-            if (this._encoding === 'deflate' && !this._deflateRawFallback && !this._produced) {
-                this._deflateRawFallback = true;
-                this._stream = new zlib.InflateRaw();
-                const out = new Uint8Array(this._stream.inflate(chunk));
-                this._produced = true;
-                this._total += out.length;
-                if (this._total > this._maxOutput) throw new Error(`decompressed output exceeds ${this._maxOutput} bytes`);
-                return out;
-            }
-            throw err;
+            if (!this._rawFallbackAvailable) throw err;
+            this._rawFallbackAvailable = false;
+            this._stream = new zlib.InflateRaw();
+            out = new Uint8Array(this._stream.inflate(chunk));
         }
+        this._rawFallbackAvailable = false;
+        this._total += out.length;
+        if (this._total > this._maxOutput) throw new Error(`decompressed output exceeds ${this._maxOutput} bytes`);
+        return out;
     }
     get encoding(): string { return this._encoding; }
     get isActive(): boolean { return this._stream !== null; }

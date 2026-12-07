@@ -778,7 +778,7 @@ export class H1ServerConnection implements ProtocolConnection {
     private parser: CModuleHTTP.Parser;
     private method = ''; private url = ''; private reqHeaders: Array<[string, string]> = [];
     private headerField = ''; private headerValue: string | null = null; private headersOk = false;
-    private expectBody = false; private contentLength = 0; private chunked = false;
+    private contentLength = 0; private chunked = false;
     private bodyRead = 0;
     private response: H1ServerResponse | null = null;
     /** Header-block fault (oversized headers, bad framing) — answer 400, never run the handler. */
@@ -902,7 +902,6 @@ export class H1ServerConnection implements ProtocolConnection {
 
     /** Whether the message finished short of what its framing promised (only called before completion). */
     private bodyIncomplete(): boolean {
-        if (!this.expectBody) return false;
         // Chunked ends only at the 0-chunk, so not being completed means short.
         if (this.chunked) return true;
         return this.bodyRead < this.contentLength;
@@ -977,11 +976,11 @@ export class H1ServerConnection implements ProtocolConnection {
                 return;
             }
             if (isChunkedEncoding(te)) {
-                this.chunked = true; this.expectBody = true;
+                this.chunked = true;
             } else if (cl) {
                 const len = contentLengths.length > 1 ? -1 : parseSingleContentLength(cl) ?? -1;
                 if (len < 0) { this.rejectHeaders(new Error('invalid Content-Length')); return; }
-                this.contentLength = len; this.expectBody = len > 0;
+                this.contentLength = len;
             }
         };
         this.parser.onBody = (buf, off, len) => {
@@ -1039,7 +1038,7 @@ export class H1ServerConnection implements ProtocolConnection {
     private async readAndHandleRequest(handler: (req: H1ServerRequest, res: RawResponse) => void | Promise<void>, onHeaders?: () => void, onBodyComplete?: () => void): Promise<boolean> {
         this.requestInProgress = false;
         this.method = ''; this.url = ''; this.reqHeaders = []; this.headerField = ''; this.headerValue = null; this.headersOk = false;
-        this.expectBody = false; this.contentLength = 0; this.chunked = false; this.bodyRead = 0;
+        this.contentLength = 0; this.chunked = false; this.bodyRead = 0;
         this.requestHttpVersion = '1.1';
         this.requestError = null; this.requestErrorStatus = 400;
         this.headerBytes = 0;
@@ -1118,7 +1117,7 @@ export class H1ServerConnection implements ProtocolConnection {
                 req.method = this.method;
                 req.url = this.url;
                 req.httpVersion = this.requestHttpVersion;
-                if (this.expectBody) req.body = () => body.poll();
+                if (this.chunked || this.contentLength > 0) req.body = () => body.poll();
                 handlePromise = Promise.resolve(handler(req, res));
                 const response = this.response;
                 responsePromise = handlePromise.then(() => response.release());
