@@ -141,6 +141,7 @@ export class HttpRequestBuilder {
 
 interface PreparedH1Request {
     head: Uint8Array;
+    method: string;
     chunked: boolean;
     contentLength: number | null;
     hasBody: boolean;
@@ -185,9 +186,10 @@ function prepareH1Request(req: RawRequest): PreparedH1Request {
         throw new Error('chunked transfer encoding requires HTTP/1.1');
     }
 
-    const builder = new HttpRequestBuilder({ method: req.method, path: req.url, httpVersion });
+    const method = req.method ? req.method.toUpperCase() : 'GET';
+    const builder = new HttpRequestBuilder({ method, path: req.url, httpVersion });
     for (const [name, value] of headers) builder.setHeader(name, value);
-    return { head: builder.build(), chunked, contentLength, hasBody };
+    return { head: builder.build(), method, chunked, contentLength, hasBody };
 }
 
 class H1ClientRequest {
@@ -245,7 +247,7 @@ class H1ClientRequest {
         if (this.responseRead) throw new Error('response already read');
         this.responseRead = true;
         try {
-            return await this.conn.readResponse();
+            return await this.conn.readResponse(this.framing.method);
         } catch (err) {
             this.abort();
             throw err;
@@ -298,7 +300,7 @@ export class HttpResponseParser {
     public onComplete?: () => void;
     public onError?: (error: Error) => void;
 
-    constructor() { this.parser = new http.Parser(http.RESPONSE); this.setupCallbacks(); }
+    constructor(private readonly skipBody = false) { this.parser = new http.Parser(http.RESPONSE); this.setupCallbacks(); }
 
     private resetMessage(): void {
         this.statusCode = 0; this.statusText = ''; this.headers = [];
@@ -327,9 +329,12 @@ export class HttpResponseParser {
             this.interimResponse = this.statusCode >= 100 && this.statusCode < 200 && this.statusCode !== 101;
             this.httpVersion = `${httpMajor}.${httpMinor}`;
             if (!this.interimResponse) {
-                const ce = this.headers.find(([n]) => n === 'content-encoding');
-                if (ce) this.decompressor = new StreamingDecompressor(ce[1]);
+                if (!this.skipBody) {
+                    const ce = this.headers.find(([n]) => n === 'content-encoding');
+                    if (ce) this.decompressor = new StreamingDecompressor(ce[1]);
+                }
                 this.onHeadersComplete?.(this.statusCode, this.headers);
+                if (this.skipBody) return 1;
             }
         };
         this.parser.onBody = (buf, off, len) => {
@@ -1306,8 +1311,8 @@ class H1ClientConnection implements ProtocolConnection {
         active?.connectionClosed();
     }
     destroy(): void { this.close(); }
-    async readResponse(): Promise<RawResponse> {
-        if (!this.parser || this.parser.isCompleted) this.parser = new HttpResponseParser();
+    async readResponse(method: string): Promise<RawResponse> {
+        if (!this.parser || this.parser.isCompleted) this.parser = new HttpResponseParser(method === 'HEAD');
         return this.driveParser(this.parser);
     }
 
