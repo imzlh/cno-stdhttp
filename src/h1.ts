@@ -329,7 +329,9 @@ export class HttpResponseParser {
             this.interimResponse = this.statusCode >= 100 && this.statusCode < 200 && this.statusCode !== 101;
             this.httpVersion = `${httpMajor}.${httpMinor}`;
             if (!this.interimResponse) {
-                if (!this.skipBody) {
+                const bodyless = this.skipBody || this.statusCode < 200
+                    || this.statusCode === 204 || this.statusCode === 205 || this.statusCode === 304;
+                if (!bodyless) {
                     const ce = this.headers.find(([n]) => n === 'content-encoding');
                     if (ce) this.decompressor = new StreamingDecompressor(ce[1]);
                 }
