@@ -681,10 +681,10 @@ export class H2Connection implements ProtocolConnection {
     }
 
     /** Stop new streams and close once existing streams have ended. */
-    beginDrain(): void {
+    beginDrain(sendGoaway = this.isServer): void {
         if (this._closed) return;
         this.draining = true;
-        this.goaway();
+        if (sendGoaway) this.goaway();
         this.finishDrain();
     }
 
