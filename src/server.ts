@@ -106,6 +106,7 @@ function isServable(v: HttpVersion): boolean {
 export class Server {
     public readonly config: Required<ServerConfig>;
     public readonly handler: RequestHandler;
+    public onH1Connection?: (connection: H1ServerConnection, transport: HttpRequest['connection']['transport']) => void;
     public onRequestError: ((error: Error, socket: TcpSocket) => void) | null = null;
 
     private listener: CModuleStreams.TCP | CModuleStreams.Pipe | null = null;
@@ -438,9 +439,12 @@ export class Server {
             });
             if (this.draining) this.applyDrainPolicy(protoConn);
 
-            await this.h1RequestLoop(protoConn as H1ServerConnection);
-            if (!(protoConn as H1ServerConnection).isUpgraded) {
-                protoConn.close();
+            const connection = protoConn as H1ServerConnection;
+            try {
+                this.onH1Connection?.(connection, socket.socket as HttpRequest['connection']['transport']);
+                await this.h1RequestLoop(connection);
+            } finally {
+                if (!connection.isUpgraded) connection.close();
             }
         } finally {
             const upgraded = version !== HttpVersion.HTTP2
@@ -642,32 +646,26 @@ export class Server {
 
     private async h1RequestLoop(conn: H1ServerConnection): Promise<void> {
         let keepAlive = true;
-        let firstRequest = true;
         let requestCount = 0;
         while (keepAlive && !conn.isClosed()) {
-            const timeoutMs = firstRequest ? this.config.requestTimeout : this.config.keepAliveTimeout;
             let timedOut = false;
-            let tid: number | null = timeoutMs > 0
-                ? timers.setTimeout(() => { timedOut = true; conn.close(); }, timeoutMs)
-                : null;
+            let timer: number | null = null;
+            const setDeadline = (timeout: number) => {
+                if (timer !== null) timers.clearTimeout(timer);
+                timer = timeout > 0 ? timers.setTimeout(() => {
+                    timedOut = true;
+                    conn.close();
+                }, timeout) : null;
+            };
+            setDeadline(requestCount === 0 ? this.config.requestTimeout : this.config.keepAliveTimeout);
             // Tell H1 before the handler writes so the response announces Connection: close.
             if (requestCount + 1 >= this.config.maxRequestsPerConnection) conn.disableKeepAlive();
             try {
                 keepAlive = await conn.handleRequest(req => this.handler({
                     ...req, connection: this.requestConnection(conn.socket, conn),
                 }, this.toHttpResponse(conn)), () => {
-                    // A reused connection leaves the idle keep-alive deadline behind.
-                    if (!firstRequest) {
-                        if (tid !== null) timers.clearTimeout(tid);
-                        tid = this.config.requestTimeout > 0
-                            ? timers.setTimeout(() => { timedOut = true; conn.close(); }, this.config.requestTimeout)
-                            : null;
-                    }
-                }, () => {
-                    // Timed up to end of body read (including paused consumers), not through the handler's response work.
-                    if (tid !== null) { timers.clearTimeout(tid); tid = null; }
-                });
-                firstRequest = false;
+                    if (requestCount !== 0) setDeadline(this.config.requestTimeout);
+                }, () => setDeadline(0));
                 requestCount++;
                 if (requestCount >= this.config.maxRequestsPerConnection) keepAlive = false;
             } catch (err) {
@@ -679,7 +677,7 @@ export class Server {
                     } catch (cbErr) { console.error("onRequestError threw:", cbErr); }
                 }
                 keepAlive = false;
-            } finally { if (tid !== null) timers.clearTimeout(tid); }
+            } finally { setDeadline(0); }
         }
     }
 

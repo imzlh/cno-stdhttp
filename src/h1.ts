@@ -605,6 +605,7 @@ export class H1ServerResponse {
         const connection = this.requireConnection();
         try {
             await connection.socket.write(bytes);
+            connection.observer?.onActivity();
         } catch (err) {
             const fault = err instanceof Error ? err : new Error(String(err));
             connection.markTransportError(fault);
@@ -771,10 +772,17 @@ export class H1ServerResponse {
     }
 }
 
+export interface H1ConnectionObserver {
+    onActivity(): void;
+    onIdle(): void;
+    onUpgrade(): void;
+}
+
 export class H1ServerConnection implements ProtocolConnection {
     readonly version = HttpVersion.HTTP11;
     readonly secure: boolean;
     readonly socket: TcpSocket;
+    observer?: H1ConnectionObserver;
     /** Idle keep-alive timeout (ms); Node emits Keep-Alive: timeout=<sec> from this. */
     private keepAliveTimeoutMs: number;
     private maxHeadersCount: number;
@@ -820,6 +828,7 @@ export class H1ServerConnection implements ProtocolConnection {
     }
 
     isClosed(): boolean { return this._closed; }
+    get isIdle(): boolean { return !this._upgraded && !this.requestInProgress; }
 
     get currentResponse(): H1ServerResponse {
         assert(this.response, 'No active HTTP response');
@@ -842,7 +851,7 @@ export class H1ServerConnection implements ProtocolConnection {
         this.keepAlive = false;
         if (this.response) this.response.keepAlive = false;
         // Node's server.close() does not own upgraded sockets; only force shutdown close()s them.
-        if (!this._upgraded && !this.requestInProgress) this.close();
+        if (this.isIdle) this.close();
     }
 
     private peerClosedError(): Error {
@@ -877,6 +886,7 @@ export class H1ServerConnection implements ProtocolConnection {
                 this.close();
                 return;
             }
+            this.observer?.onActivity();
             chunks.push(data);
             buffered += data.byteLength;
             if (buffered >= MAX_RESPONSE_READ_AHEAD_BYTES) stop();
@@ -1025,9 +1035,9 @@ export class H1ServerConnection implements ProtocolConnection {
         this.headerValue = null;
     }
 
-    async handleRequest(handler: (req: H1ServerRequest, res: RawResponse) => void | Promise<void>, onHeaders?: () => void, onBodyComplete?: () => void): Promise<boolean> {
+    async handleRequest(handler: (req: H1ServerRequest, res: RawResponse) => void | Promise<void>, onStart?: () => void, onBodyComplete?: () => void): Promise<boolean> {
         try {
-            return await this.readAndHandleRequest(handler, onHeaders, onBodyComplete);
+            return await this.readAndHandleRequest(handler, onStart, onBodyComplete);
         } catch (error) {
             const fault = error instanceof Error ? error : new Error(String(error));
             this.markTransportError(fault);
@@ -1042,7 +1052,7 @@ export class H1ServerConnection implements ProtocolConnection {
         }
     }
 
-    private async readAndHandleRequest(handler: (req: H1ServerRequest, res: RawResponse) => void | Promise<void>, onHeaders?: () => void, onBodyComplete?: () => void): Promise<boolean> {
+    private async readAndHandleRequest(handler: (req: H1ServerRequest, res: RawResponse) => void | Promise<void>, onStart?: () => void, onBodyComplete?: () => void): Promise<boolean> {
         this.requestInProgress = false;
         this.method = ''; this.url = ''; this.reqHeaders = []; this.headerField = ''; this.headerValue = null; this.headersOk = false;
         this.contentLength = 0; this.chunked = false; this.bodyRead = 0;
@@ -1099,7 +1109,11 @@ export class H1ServerConnection implements ProtocolConnection {
                 break;
             }
             if (data.length === 0) continue;
-            this.requestInProgress = true;
+            if (!this.requestInProgress) {
+                this.requestInProgress = true;
+                onStart?.();
+            }
+            this.observer?.onActivity();
 
             const r = this.parser.execute(data.buffer.slice(data.byteOffset, data.byteLength + data.byteOffset));
 
@@ -1120,7 +1134,6 @@ export class H1ServerConnection implements ProtocolConnection {
             if (this.headersOk && !handlerStarted) {
                 handlerStarted = true;
                 this.response = new H1ServerResponse(this, this.method, this.requestHttpVersion, this.keepAlive, this.keepAliveTimeoutMs);
-                onHeaders?.();
                 req.method = this.method;
                 req.url = this.url;
                 req.httpVersion = this.requestHttpVersion;
@@ -1185,8 +1198,9 @@ export class H1ServerConnection implements ProtocolConnection {
             removeClose();
             this.requestInProgress = false;
         }
-        if (this.transportError || this._closed) return false;
-        return !this._upgraded && this.keepAlive && (!this.response || this.response.keepAlive);
+        if (this.transportError || this._closed || this._upgraded || !this.keepAlive || this.response?.keepAlive === false) return false;
+        this.observer?.onIdle();
+        return true;
     }
 
     receive(_d: Uint8Array): void { }
@@ -1198,6 +1212,7 @@ export class H1ServerConnection implements ProtocolConnection {
     close(): void {
         if (this._closed) return;
         this._closed = true;
+        this.observer = undefined;
         this.response?.fail(this.transportError ?? this.peerClosedError());
         this.responseReadCleanup?.();
         this.requestInProgress = false;
@@ -1227,6 +1242,9 @@ export class H1ServerConnection implements ProtocolConnection {
         }
         this._upgraded = true;
         this.keepAlive = false;
+        const observer = this.observer;
+        this.observer = undefined;
+        observer?.onUpgrade();
     }
     get isUpgraded(): boolean { return this._upgraded; }
     takeUpgradeLeftover(): Uint8Array | null { const v = this.upgradeLeftover; this.upgradeLeftover = null; return v; }
