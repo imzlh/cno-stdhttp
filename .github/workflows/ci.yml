@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: imzlh/circu.js
-          ref: d4ad1b5ae718262659cf85053d54aee8f49af979
+          ref: bbb6c07ac3e0b58e9a97b25fb0d351cb3a93d44f
           path: circu.js
           sparse-checkout: types
       - uses: pnpm/action-setup@v4
